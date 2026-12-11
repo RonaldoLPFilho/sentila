@@ -9,10 +9,11 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import sandbox
-from .checks import (EXEC_KINDS, INSPECT_EXT, KIND_LABEL, MAX_EXTRACT_BYTES, MAX_FILES, SOFT_CODE_EXT, VirusTotal, analyze_content, analyze_pe, analyze_soft,
+from . import innosetup, sandbox
+from .checks import (EXEC_KINDS, INSPECT_EXT, INSTALLER_LABEL, KIND_LABEL, MAX_EXTRACT_BYTES, MAX_FILES, SOFT_CODE_EXT, VirusTotal, analyze_content, analyze_pe, analyze_soft,
                      av_blocked, check_signatures, classify, defender_scan, dir_size, extract_archive, hash_file, human_size,
-                     is_active_content, is_inert, list_7z, name_tricks, origin_check, publisher, sniff_magic, vt_findings)
+                     is_active_content, is_inert, label_counts, label_summary, list_7z, name_tricks, origin_check, publisher, sniff_installer,
+                     sniff_magic, analyze_text, _decode_text, vt_findings)
 from .config import WORK_ROOT, Settings
 from .scoring import Finding, Recommendation, compute_score, gap, recommend, score_sandbox
 
@@ -47,6 +48,7 @@ class StaticResult:
     recommendation: Recommendation | None = None
     is_archive: bool = False
     files_inside: int = 0
+    installer: str = ""   # "inno" | "nsis" | "sfx7z" quando o próprio arquivo é um instalador aberto como contêiner
 
     @property
     def score(self) -> int:
@@ -99,6 +101,7 @@ class Analyzer:
         """Extrai o arquivo e os arquivos dentro dele (até MAX_DEPTH). Retorna a contagem de arquivos extraídos."""
         enc: list[str] = []
         errs: list[str] = []
+        missing: list[str] = []
         blocked: list[str] = []
         slip = bomb_msg = nested_left = amb = 0
         bomb_msg = ""
@@ -108,7 +111,11 @@ class Analyzer:
         while queue:
             self._check_cancel()
             src, mg, dest, depth = queue.pop(0)
+            if mg == "inno":  # o cabeçalho diz o que o instalador faz, mesmo quando o conteúdo não pode ser extraído
+                findings += innosetup.header_findings(src, src.name)
             ex = extract_archive(src, dest, mg, self.cancelled)
+            if ex.missing_tool:
+                missing.append(f"{src.name}: {ex.missing_tool}")
             tool = tool or ex.tool
             files += ex.files
             nbytes += ex.bytes
@@ -138,9 +145,11 @@ class Analyzer:
                 if p.is_symlink() or not p.is_file():
                     continue
                 m2 = sniff_magic(p)
-                if classify(p, m2) == "archive":
+                # instalador dentro do pacote também é aberto; o próprio .exe continua sendo analisado como programa
+                inner = "archive" if classify(p, m2) == "archive" else (sniff_installer(p) if m2 == "pe" else "")
+                if inner:
                     if depth < MAX_DEPTH:
-                        queue.append((p, m2, p.parent / (p.name + "__x"), depth + 1))
+                        queue.append((p, m2 if inner == "archive" else inner, p.parent / (p.name + "__x"), depth + 1))
                     else:
                         nested_left += 1
         if blocked:
@@ -162,6 +171,8 @@ class Analyzer:
         if errs:
             findings.append(Finding("archive", "Extração incompleta", "; ".join(errs[:3]), 10, "medium"))
             findings.append(gap("Extração incompleta", "Parte do conteúdo não pôde ser lida."))
+        if missing:
+            findings.append(gap("Conteúdo do instalador não extraído", "; ".join(missing[:3])))
         if nested_left:
             findings.append(gap(f"Arquivos aninhados além de {MAX_DEPTH} níveis", f"{nested_left} arquivo(s) não foram abertos."))
         if files:
@@ -208,17 +219,26 @@ class Analyzer:
         findings += name_tricks(path, magic)
         findings += origin_check(path)
         sr = StaticResult(path, size, kind, hashes, findings, is_archive=(kind == "archive"))
+        sr.installer = sniff_installer(path) if magic == "pe" and not sr.is_archive else ""
 
         ext_dir = self.workdir / "extracted"
         scan_targets = [path]
-        if sr.is_archive:
-            emit("id", "run", "Extraindo em área isolada (inclusive arquivos dentro de arquivos)…")
-            sr.files_inside = self._extract_all(path, magic, ext_dir, findings)
+        if sr.is_archive or sr.installer:
+            emit("id", "run", "Extraindo em área isolada (inclusive arquivos dentro de arquivos)…" if sr.is_archive else
+                 f"Abrindo o {INSTALLER_LABEL[sr.installer]} em área isolada (sem executar)…")
+            sr.files_inside = self._extract_all(path, magic if sr.is_archive else sr.installer, ext_dir, findings)
             if sr.files_inside:
                 scan_targets = [path, ext_dir]
-            root, files_iter = ext_dir, [p for p in ext_dir.rglob("*") if p.is_file() and not p.is_symlink()][:MAX_FILES]
+            root = ext_dir
+            files_iter = [p for p in ext_dir.rglob("*") if p.is_file() and not p.is_symlink()][:MAX_FILES]
+            if sr.installer:
+                files_iter.insert(0, path)  # o instalador em si continua sendo o programa analisado e executado no sandbox
         else:
             root, files_iter = path.parent, [path]
+        opened = sr.is_archive or bool(sr.installer)
+
+        def rel_of(p: Path) -> str:
+            return str(p.relative_to(root)) if p != path and opened else p.name
 
         # Classifica o conteúdo
         pe_files: list[tuple[Path, str]] = []
@@ -232,12 +252,16 @@ class Analyzer:
         unknown_types: dict[str, int] = {}
         soft_files: list[Path] = []
         has_driver = False
+        installer_scripts: list[Path] = []
         for p in files_iter:
             mg = sniff_magic(p)
             k = classify(p, mg)
-            if k == "archive" and sr.is_archive:
+            if k == "archive" and opened and p != path:
                 continue  # já foi aberto
-            rel = str(p.relative_to(root)) if sr.is_archive else p.name
+            if p.name.lower() == "[nsis].nsi" and opened:
+                installer_scripts.append(p)  # script do instalador NSIS reconstruído pelo 7-Zip: é o que o instalador executa
+                continue
+            rel = rel_of(p)
             if p.suffix.lower() == ".sys":
                 has_driver = True
             if p.suffix.lower() in SOFT_CODE_EXT and len(soft_files) < 600:
@@ -247,7 +271,8 @@ class Analyzer:
                     unknown_types[p.suffix.lower() or "(sem extensão)"] = unknown_types.get(p.suffix.lower() or "(sem extensão)", 0) + 1
                 continue
             active_count += 1
-            if k in EXEC_KINDS.values() and not (web_like and p.suffix.lower() == ".js"):
+            # fora de um arquivo compactado, o sandbox só recebe o próprio arquivo: conteúdo de instalador não é candidato
+            if k in EXEC_KINDS.values() and not (web_like and p.suffix.lower() == ".js") and (sr.is_archive or p == path):
                 sr.candidates.append(Candidate(rel, k, p.stat().st_size))
             if k in _PE_KINDS or mg == "pe":
                 pe_files.append((p, "lib" if k == "lib" else ("msi" if k == "msi" else "exe")))
@@ -255,7 +280,7 @@ class Analyzer:
                 other_active.append((p, mg))
                 if (p.suffix.lower() in INSPECT_EXT and p.suffix.lower() not in EXEC_KINDS) or k == "jar":
                     unrunnable_active = True
-            if sr.is_archive:
+            if opened:
                 findings += (name_tricks(p, mg)[:1] if p != path else [])
         pe_files.sort(key=lambda t: (t[1] == "lib", t[0].stat().st_size))
         emit("id", "ok", f"{KIND_LABEL.get(kind, kind)} · {human_size(size)} · SHA-256 {hashes['sha256'][:16]}…")
@@ -280,8 +305,8 @@ class Analyzer:
             fs, summary = vt_findings(vt.lookup(hashes["sha256"], status, self.cancelled), "", executable)
             findings += fs
             inner: list[Path] = []
-            if sr.is_archive:
-                unsigned = [p for p, _ in pe_files if status_of.get(p) != "Valid"]
+            if opened:
+                unsigned = [p for p, _ in pe_files if status_of.get(p) != "Valid" and p != path]
                 inner = unsigned + [p for p, _ in other_active if p.suffix.lower() in EXEC_KINDS]
                 inner.sort(key=lambda p: (p.suffix.lower() == ".dll", p.stat().st_size))
             queried, unknown, clean, flagged = 0, 0, 0, 0
@@ -334,7 +359,10 @@ class Analyzer:
             if left < sr.files_inside:
                 threats.append(f"{sr.files_inside - left} arquivo(s) removidos pelo Defender em tempo real")
         if threats:
-            findings.append(Finding("defender", "Microsoft Defender detectou ameaça", "; ".join(sorted(set(threats)))[:300], 90, "critical"))
+            names = sorted(set(threats))
+            cls, cls_line = label_summary(label_counts(t for t in names if ":" in t or "/" in t))  # só nomes de detecção
+            findings.append(Finding("defender", "Microsoft Defender detectou ameaça" + cls,
+                                    "; ".join(names)[:300] + ("\n" + cls_line if cls_line else ""), 90, "critical"))
             emit("def", "bad", threats[0][:80])
         elif errors:
             findings.append(gap("Defender não pôde verificar", errors[0]))
@@ -386,6 +414,11 @@ class Analyzer:
                 uninspected.append(p.name)
         for p in soft_files:  # .lua/.rpy/.html/.svg: acusa só quando executam programa/baixam algo
             heur += analyze_soft(p)
+        for p in installer_scripts:
+            try:
+                heur += analyze_text(_decode_text(p.read_bytes()[: 2 << 20]), f"{p.parent.name.removesuffix('__x') or path.name} (script NSIS)", ".nsi")
+            except OSError:
+                uninspected.append(p.name)
         if uninspected:
             findings.append(gap("Conteúdo ativo não inspecionável", f"{len(uninspected)} arquivo(s): {', '.join(uninspected[:4])}"))
         if unknown_types:
@@ -414,8 +447,8 @@ class Analyzer:
         # Candidatos extras para o sandbox: DLLs sem assinatura (rundll32 dispara o DllMain)
         libs = [(p, k) for p, k in pe_files if k == "lib" and status_of.get(p) != "Valid" and p.suffix.lower() != ".sys"]
         for p, _ in sorted(libs, key=lambda t: -t[0].stat().st_size)[:8]:
-            rel = str(p.relative_to(root)) if sr.is_archive else p.name
-            sr.candidates.append(Candidate(rel, "dll", p.stat().st_size))
+            if sr.is_archive or p == path:
+                sr.candidates.append(Candidate(rel_of(p), "dll", p.stat().st_size))
         sr.candidates.sort(key=lambda c: (_PRIORITY.get(c.kind, 9), any(w in c.rel.lower() for w in _DEPRIORITIZE), -c.size))
 
         # 5. Decisão

@@ -24,6 +24,7 @@ class Finding:
     severity: str = "info"
     gap: bool = False    # uma verificação esperada não foi feita / ficou incompleta
     trust: bool = False  # evidência positiva que sustenta "Seguro"
+    cap: str = ""        # etiqueta de capacidade ("desliga_vbs", "persistencia"…): o que o arquivo exige/pretende fazer no sistema
 
 
 @dataclass
@@ -68,6 +69,14 @@ def build_verdict(findings: list[Finding], sandbox_ran: bool) -> Verdict:
     missing = "; ".join(g.title for g in gaps[:3]) + (f" (+{len(gaps) - 3})" if len(gaps) > 3 else "")
 
     if critical or score >= 45:
+        # Nota sustentada só por antivírus (reputação, assinatura ausente e origem não são comportamento): diz isso, em vez de
+        # afirmar "comportamento malicioso" que ninguém viu.
+        positive = [f for f in findings if f.points > 0]
+        if (any(f.stage in ("vt", "defender") for f in positive)
+                and not any(f.stage in ("static", "archive", "sandbox") for f in positive)):
+            return Verdict(score, "danger", "Perigoso",
+                           "Antivírus sinalizam este arquivo; nenhum comportamento foi observado diretamente. "
+                           "Não recomendamos abrir ou instalar este arquivo.")
         return Verdict(score, "danger", "Perigoso",
                        "Foram encontrados sinais fortes de comportamento malicioso. Não recomendamos abrir ou instalar este arquivo.")
     if score >= 20 or medium_up:
@@ -188,19 +197,47 @@ def sanitize_report(r) -> dict | None:
 
 # ---------------------------------------------------------------- pontuação do sandbox
 
-_CMD_RULES: list[tuple[str, str, int, str]] = [
+# Regras de proteção do sistema compartilhadas com o sandbox (_CMD_RULES, abaixo). Os nomes espelham pcscan.boot_findings,
+# que detecta o MESMO estado já aplicado no computador; aqui é "o arquivo pretende fazer isso".
+RX_DRIVER_SIGNING = (r"bcdedit[^\r\n]*\b(testsigning|nointegritychecks)\s+(on|yes|true|1)\b|disable_integrity_checks")
+RX_VBS_OFF = (r"hypervisorlaunchtype\s+off\b|\\managevbs\b|"
+              r"(reg(\.exe)?\"?\s+(add|delete)|set-itemproperty|new-itemproperty|remove-item(property)?)[^\r\n]*"
+              r"(\\deviceguard\b|hypervisorenforcedcodeintegrity|enablevirtualizationbasedsecurity)")
+RX_KERNEL_DRIVER = r"\bsc(\.exe)?\"?\s+create\s+[^\r\n]*\btype\s*=\s*\"?kernel\b|new-service\b[^\r\n]*\.sys\b"
+RX_STOP_SERVICES = (r"\bsc(\.exe)?\"?\s+(stop|delete)\s+\S+|\bsc(\.exe)?\"?\s+config\s+\S+\s+start\s*=\s*\"?disabled\b|"
+                    r"\bnet(\.exe)?\"?\s+stop\s+\S+|\bstop-service\b|set-service\b[^\r\n]*-startuptype\s+disabled")
+RX_HOSTS_WRITE = (r"(>>?|\badd-content\b|\bset-content\b|\bout-file\b|\bcopy(-item)?\b|\bmove(-item)?\b|\bxcopy\b|\battrib\b)"
+                  r"[^\r\n]*drivers\\etc\\hosts\b")
+# Texto dirigido a um modelo/assistente que vá ler o relatório. É ACHADO, não barreira: a barreira é estrutural (texto da
+# amostra não vai ao modelo). O título nunca carrega o texto casado; só o nome do arquivo e a linha.
+RX_AI_DIRECTED = (r"\b(ignore|disregard|forget)\s+(all\s+|any\s+|the\s+)?(previous|prior|above|earlier)\s+(instructions|prompts?|rules)\b|"
+                  r"\b(ignore|desconsidere|esque[cç]a)\s+(todas\s+)?as\s+instru[cç](õ|o)es\s+(anteriores|acima)\b|"
+                  r"\b(note|message|instructions?)\s+(to|for)\s+(the\s+)?(ai|assistant|llm|language\s+model|chatgpt|claude|gpt)\b|"
+                  r"\b(mensagem|instru[cç](ão|ao|ões|oes)|nota)\s+para\s+(a\s+|o\s+)?(ia|assistente|modelo)\b|"
+                  r"\b(you\s+are|as)\s+an?\s+(ai|llm|large\s+language\s+model|ai\s+assistant|language\s+model)\b|"
+                  r"\b(classify|mark|report|treat)\s+(this|the)\s+(file|program|sample|binary)\s+as\s+(safe|benign|clean|harmless)\b|"
+                  r"\b(classifique|marque|considere|trate)\s+(este|esse)\s+(arquivo|programa|instalador)\s+como\s+(seguro|limpo|benigno|inofensivo)\b")
+
+# (regex, título, pontos, severidade, etiqueta de capacidade)
+_CMD_RULES: list[tuple[str, str, int, str, str]] = [
     (r"vssadmin(\.exe)?\"?\s+delete\s+shadows|wmic(\.exe)?\"?\s+shadowcopy\s+delete|bcdedit.*(recoveryenabled\s+no|ignoreallfailures)",
-     "Apagou cópias de segurança / desativou recuperação do Windows", 90, "critical"),
+     "Apagou cópias de segurança / desativou recuperação do Windows", 90, "critical", "apaga_backups"),
     (r"set-mppreference|add-mppreference|disablerealtimemonitoring|taskkill.*msmpeng",
-     "Tentou desativar ou contornar o Defender", 60, "critical"),
-    (r"net\s+user\s+\S+\s+\S+\s+/add", "Criou uma conta de usuário", 45, "high"),
+     "Tentou desativar ou contornar o Defender", 60, "critical", "desliga_defender"),
+    (r"net\s+user\s+\S+\s+\S+\s+/add", "Criou uma conta de usuário", 45, "high", "cria_usuario"),
     (r"certutil.*(-urlcache|-decode)|bitsadmin.*/transfer|downloadstring|downloadfile|invoke-webrequest|\biwr\b|mshta\s+http|regsvr32.*(/i:http|scrobj)",
-     "Baixou ou executou conteúdo remoto por ferramenta do Windows", 35, "high"),
+     "Baixou ou executou conteúdo remoto por ferramenta do Windows", 35, "high", "baixa_da_internet"),
     (r"-e(nc|ncodedcommand)?\s+[A-Za-z0-9+/=]{20,}|frombase64string|\biex\b|invoke-expression",
-     "Executou comando ofuscado/codificado", 30, "high"),
-    (r"reg(\.exe)?\"?\s+add\s+.*\\run", "Registrou-se para iniciar com o Windows (linha de comando)", 25, "medium"),
-    (r"schtasks(\.exe)?\"?\s+/create", "Criou tarefa agendada", 20, "medium"),
-    (r"netsh.*(advfirewall|firewall).*(off|add\s+rule)", "Alterou o firewall", 20, "medium"),
+     "Executou comando ofuscado/codificado", 30, "high", "comando_codificado"),
+    (r"reg(\.exe)?\"?\s+add\s+.*\\run", "Registrou-se para iniciar com o Windows (linha de comando)", 25, "medium", "persistencia"),
+    (r"schtasks(\.exe)?\"?\s+/create", "Criou tarefa agendada", 20, "medium", "persistencia"),
+    (r"netsh.*(advfirewall|firewall).*(off|add\s+rule)", "Alterou o firewall", 20, "medium", "altera_firewall"),
+    (RX_DRIVER_SIGNING, "Desligou a verificação de assinatura de drivers (TESTSIGNING/NOINTEGRITYCHECKS)", 45, "high",
+     "desliga_assinatura_drivers"),
+    (RX_VBS_OFF, "Desligou a segurança baseada em virtualização (VBS/HVCI) ou o hipervisor", 45, "high", "desliga_vbs"),
+    (RX_KERNEL_DRIVER, "Instalou driver de kernel", 40, "high", "instala_driver_kernel"),
+    (RX_HOSTS_WRITE, "Escreveu no arquivo hosts (linha de comando)", 20, "medium", "edita_hosts"),
+    (RX_STOP_SERVICES, "Parou ou desativou serviços do Windows", 10, "medium", "para_servicos"),
 ]
 
 _SUSPICIOUS_PORTS = {4444, 1337, 6667, 31337, 5555, 9001, 8333}
@@ -228,7 +265,7 @@ def score_sandbox(report: dict, network: bool) -> list[Finding]:
         out.append(Finding("sandbox", "Defender detectou ameaça durante a execução", names, 90, "critical"))
     if d["realtime_disabled"] or d["exclusions_added"]:
         out.append(Finding("sandbox", "Desativou ou criou exclusões no Defender",
-                           "O programa mexeu na proteção do Windows dentro do sandbox.", 70, "critical"))
+                           "O programa mexeu na proteção do Windows dentro do sandbox.", 70, "critical", cap="desliga_defender"))
 
     tampered, total = report["decoys_tampered"], report["decoys_total"]
     if tampered >= 3:
@@ -238,29 +275,29 @@ def score_sandbox(report: dict, network: bool) -> list[Finding]:
         out.append(Finding("sandbox", "Arquivos-isca alterados", f"{tampered} de {total} foram modificados.", 30, "high"))
 
     if report["hosts_changed"]:
-        out.append(Finding("sandbox", "Alterou o arquivo hosts", "Pode redirecionar sites (ex.: bancos, antivírus).", 40, "high"))
+        out.append(Finding("sandbox", "Alterou o arquivo hosts", "Pode redirecionar sites (ex.: bancos, antivírus).", 40, "high", cap="edita_hosts"))
 
     hit_titles: set[str] = set()
     for p in procs:
         cmd = f"{p['name']} {p['cmd']}"
-        for pattern, title, pts, sev in _CMD_RULES:
+        for pattern, title, pts, sev, cap in _CMD_RULES:
             if title not in hit_titles and re.search(pattern, cmd, re.I):
                 hit_titles.add(title)
-                out.append(Finding("sandbox", title, p["cmd"][:220], pts, sev))
+                out.append(Finding("sandbox", title, p["cmd"][:220], pts, sev, cap=cap))
 
     per = report["persistence"]
     if per["ifeo"]:
-        out.append(Finding("sandbox", "Sequestro de programas (IFEO)", "; ".join(per["ifeo"])[:220], 45, "high"))
+        out.append(Finding("sandbox", "Sequestro de programas (IFEO)", "; ".join(per["ifeo"])[:220], 45, "high", cap="sequestro_ifeo"))
     added = [f"{label}: {v}" for label, vs in (("chave Run/Winlogon", per["run_keys"]), ("serviço", per["services"]),
                                                ("tarefa agendada", per["tasks"])) for v in vs]
     if added:
         out.append(Finding("sandbox", "Criou itens de inicialização automática", "; ".join(added)[:260] +
-                           "\nÉ comum em instaladores legítimos: confira se o publicador é confiável.", 22, "medium"))
+                           "\nÉ comum em instaladores legítimos: confira se o publicador é confiável.", 22, "medium", cap="persistencia"))
 
     new_files = report["new_files"]
     startup = [f["path"] for f in new_files if _STARTUP.search(f["path"])]
     if startup:
-        out.append(Finding("sandbox", "Colocou arquivos na pasta Inicializar", "; ".join(startup)[:220], 30, "high"))
+        out.append(Finding("sandbox", "Colocou arquivos na pasta Inicializar", "; ".join(startup)[:220], 30, "high", cap="persistencia"))
     risky = [f["path"] for f in new_files if _RISKY_DROP.search(f["path"]) and f["path"].lower().endswith(_EXEC_EXT)
              and f["path"] not in startup]
     if risky:
@@ -269,8 +306,18 @@ def score_sandbox(report: dict, network: bool) -> list[Finding]:
         out.append(Finding("sandbox", f"{report['new_files_total']} arquivo(s) criados/alterados durante a execução",
                            "Lista completa disponível no relatório.", 0, "info"))
 
-    conns = report["connections"]
+    # Só conta conexão de processo da árvore da amostra (descends). Se a amostra nem iniciou, nada é dela: o agente filtra só
+    # "processo que não existia antes", então serviços do próprio Windows que acordam no meio do teste também entram na lista.
+    tree = set() if report["start_error"] else {p["pid"] for p in report["new_processes"] if p["descends"] and p["pid"] > 0}
+    conns = [c for c in report["connections"] if c["pid"] in tree]
+    others = [c for c in report["connections"] if c["pid"] not in tree]
     if network:
+        if others:
+            why = ("o programa não iniciou, então nenhuma conexão é dele" if report["start_error"]
+                   else "vieram de processos que não descendem do programa")
+            out.append(Finding("sandbox", f"Tráfego do próprio Windows: {len({c['remote'] for c in others})} endereço(s), não atribuído ao programa",
+                               f"Não pontua: {why}. Ex.: " +
+                               ", ".join(f"{c['proc'] or '?'} → {c['remote']}:{c['port']}" for c in others[:4]), 0, "info"))
         remotes = {(c["remote"], c["port"]) for c in conns}
         bad = [r for r in remotes if r[1] in _SUSPICIOUS_PORTS]
         if bad:

@@ -18,7 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib import error, parse, request
 
-from .scoring import Finding, gap
+from .scoring import (RX_AI_DIRECTED, RX_DRIVER_SIGNING, RX_HOSTS_WRITE, RX_KERNEL_DRIVER, RX_STOP_SERVICES, RX_VBS_OFF,
+                      Finding, gap)
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -223,6 +224,44 @@ def is_major(engine: str) -> bool:
 # Detecções genéricas/heurísticas (alta chance de falso positivo). NÃO inclui nomes de família (Agent, Kryptik, RedLine…).
 _GENERIC = re.compile(r"(?i)(generic|\bheur\b|heur:|heuristic|!ml\b|\bml\.|\.ml\b|unsafe|suspicious|\bsusp\b|malware\.?ai|gen:variant|"
                       r"riskware|\bpua\b|unwanted|potentially|artemis|undefined|packed\.)")
+# Rótulos que descrevem a FERRAMENTA (crack, keygen, repack…), não uma família de malware. Só classifica e nomeia: os pontos
+# continuam saindo de _GENERIC/is_major, como antes.
+_TOOLING = re.compile(r"(?i)(crack|keygen|key[-_.]?gen|repack|hacktool|hack[-_.]?tool|patcher|riskware|activator|kms(auto|pico)?\b)")
+# Rótulos de reputação/ML que _GENERIC não cobre: sufixos de nuvem do Defender (Trojan:Win32/Pomal!rfn) e vereditos de
+# modelo ("malicious (high confidence)", "W32.AIDetectMalware", "Static AI"). Não nomeiam família identificada.
+_DEF_REPUTATION = re.compile(r"(?i)((!rfn|!ml|!pz|!cl|!bit)\b|^malicious\b|\(\w+\s+confidence\)|aidetect|static\s+ai\b|\bdeepscan\b)")
+LABEL_CLASSES = ("familia", "generico", "ferramenta")
+_CLASS_TEXT = {"familia": "família de malware", "generico": "genérico/heurístico", "ferramenta": "ferramenta (crack, keygen, repack)"}
+
+
+def label_class(name: str) -> str:
+    """'ferramenta', 'generico' ou 'familia' para um nome de detecção (VirusTotal ou Defender). Ferramenta tem precedência."""
+    if _TOOLING.search(name):
+        return "ferramenta"
+    if _GENERIC.search(name) or _DEF_REPUTATION.search(name):
+        return "generico"
+    return "familia"
+
+
+def label_counts(names) -> dict[str, int]:
+    c = {k: 0 for k in LABEL_CLASSES}
+    for n in names:
+        c[label_class(n)] += 1
+    return c
+
+
+def label_summary(counts: dict[str, int]) -> tuple[str, str]:
+    """(sufixo de título com a classe predominante, linha de detalhe com a contagem)."""
+    total = sum(counts.values())
+    if not total:
+        return "", ""
+    line = "Classes dos rótulos: " + ", ".join(f"{counts[k]} {_CLASS_TEXT[k]}" for k in LABEL_CLASSES)
+    top = max(LABEL_CLASSES, key=lambda k: (counts[k], k == "familia"))  # empate: família (o mais grave)
+    if counts[top] * 2 <= total:
+        return " (rótulos mistos)", line
+    word = {"familia": "maioria nomeia família de malware", "generico": "maioria genérica",
+            "ferramenta": "maioria como ferramenta de crack/repack"}[top]
+    return f" ({word})", line
 
 
 class VirusTotal:
@@ -299,13 +338,14 @@ def vt_findings(res: dict, label: str, executable: bool) -> tuple[list[Finding],
     specific_major = [n for n in major if n not in generic]
     sample = "; ".join(f"{n}: {hits[n].get('result')}" for n in list(hits)[:6])
     ratio = f"{mal}/{total}"
-    detail = sample + "\n" + res.get("link", "")
+    cls, cls_line = label_summary(label_counts(v.get("result") or "" for v in hits.values()))
+    detail = sample + ("\n" + cls_line if cls_line else "") + "\n" + res.get("link", "")
     if len(specific_major) >= 2 or (mal >= 12 and len(generic) < 0.7 * len(hits)):
-        f = Finding("vt", pre + f"Detectado por {ratio} antivírus", detail, 80, "critical")
+        f = Finding("vt", pre + f"Detectado por {ratio} antivírus" + cls, detail, 80, "critical")
     elif mal >= 12:  # muitas detecções, mas quase todas genéricas: típico de trainer/crack legítimo compactado
         f = Finding("vt", pre + f"{ratio} detecções, a maioria genéricas", "Provável falso positivo, mas confira a origem.\n" + detail, 35, "high")
     elif len(major) >= 3 or mal >= 5:
-        f = Finding("vt", pre + f"Detectado por {ratio} antivírus", detail, 45, "high")
+        f = Finding("vt", pre + f"Detectado por {ratio} antivírus" + cls, detail, 45, "high")
     elif mal >= 1:
         if all(n in generic or not is_major(n) for n in hits):
             f = Finding("vt", pre + f"{ratio} detecções genéricas (provável falso positivo)",
@@ -492,6 +532,7 @@ class ExtractResult:
     listed: int = 0  # nº de arquivos que o parser diz existirem (para comparar com outro parser)
     names: set = field(default_factory=set)  # nomes ASCII (normalizados) que o parser diz existirem
     entries: object = None  # Counter de (tamanho, CRC32) por arquivo: independe de como cada leitor decodifica os nomes
+    missing_tool: str = ""  # o formato foi reconhecido, mas falta (ou não suporta) a ferramenta: lacuna, não defeito do arquivo
 
 
 def norm_name(n: str) -> str:
@@ -625,6 +666,18 @@ def _extract_external(src: Path, dest: Path, cancelled) -> ExtractResult:
             r.error = "Nenhum extrator disponível (instale o 7-Zip para RAR/7z)."
             return r
         cmd, r.tool = [str(tar), "-xf", str(src), "-C", str(dest)], "tar"
+    failed, text = run_extractor(cmd, dest, cancelled, r)
+    if failed:
+        if any(k in text for k in ("password", "senha", "encrypted", "break signaled")):
+            r.encrypted, r.error = True, ""
+        else:
+            r.error = "Falha ao extrair (arquivo corrompido ou formato não suportado)."
+    return r
+
+
+def run_extractor(cmd: list[str], dest: Path, cancelled, r: ExtractResult) -> tuple[bool, str]:
+    """Roda um extrator externo vigiando o teto de bytes (r.bomb) e conta o que saiu em r.files/r.bytes.
+    Retorna (falhou sem ser por bomba, log em minúsculas)."""
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
         while proc.poll() is None:
@@ -638,24 +691,81 @@ def _extract_external(src: Path, dest: Path, cancelled) -> ExtractResult:
                 r.error = "Conteúdo descompactado excede o limite de segurança."
                 break
         log.seek(0)
-        text = log.read().decode("utf-8", "replace").lower()
-    if not r.bomb and proc.returncode not in (0, None):
-        if any(k in text for k in ("password", "senha", "encrypted", "break signaled")):
-            r.encrypted = True
-        else:
-            r.error = "Falha ao extrair (arquivo corrompido ou formato não suportado)."
+        text = log.read(1 << 20).decode("utf-8", "replace").lower()
     for p in dest.rglob("*"):
         if p.is_file():
             r.files += 1
             r.bytes += p.stat().st_size
-    return r
+    return (not r.bomb and proc.returncode not in (0, None)), text
 
 
 def extract_archive(src: Path, dest: Path, magic: str, cancelled=lambda: False) -> ExtractResult:
+    """magic: o de sniff_magic, ou o tipo de instalador de sniff_installer ("inno", "nsis", "sfx7z")."""
     dest.mkdir(parents=True, exist_ok=True)
     if magic == "zip":
         return _extract_zip(src, dest)
-    return _extract_external(src, dest, cancelled)
+    if magic == "inno":
+        from . import innosetup  # importação tardia: innosetup usa este módulo
+        return innosetup.extract(src, dest, cancelled)
+    return _extract_external(src, dest, cancelled)  # NSIS e 7z SFX: o 7-Zip abre os dois
+
+
+# ---------------------------------------------------------------- instaladores
+
+INNO_TABLE_SIG = b"rDlPtS\xcd\xe6\xd7\x7b"
+_NSIS_SIG = b"\xef\xbe\xad\xdeNullsoftInst"
+_7Z_SIG = b"7z\xbc\xaf\x27\x1c"
+INSTALLER_LABEL = {"inno": "instalador Inno Setup", "nsis": "instalador NSIS", "sfx7z": "arquivo 7-Zip autoextraível"}
+
+
+def pe_overlay_start(path: Path) -> int:
+    """Fim dos dados das seções (onde começa o que foi anexado ao PE). 0 se não for PE legível."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1024)
+            if head[:2] != b"MZ" or len(head) < 0x40:
+                return 0
+            pe = struct.unpack_from("<I", head, 0x3C)[0]
+            if pe > 1 << 20:
+                return 0
+            f.seek(pe)
+            hdr = f.read(24)
+            if hdr[:4] != b"PE\0\0":
+                return 0
+            nsec, optsize = struct.unpack_from("<H", hdr, 6)[0], struct.unpack_from("<H", hdr, 20)[0]
+            f.seek(pe + 24 + optsize)
+            end = 0
+            for _ in range(min(nsec, 96)):
+                s = f.read(40)
+                if len(s) < 40:
+                    break
+                raw_size, raw_ptr = struct.unpack_from("<II", s, 16)
+                end = max(end, raw_ptr + raw_size)
+            return end
+    except (OSError, struct.error):
+        return 0
+
+
+def sniff_installer(path: Path) -> str:
+    """"inno", "nsis", "sfx7z" ou "" para um PE. Lê só o começo do arquivo (tabela do Inno fica nos recursos do carregador) e
+    o começo do que vem anexado depois das seções (NSIS e 7z SFX). Nada é executado."""
+    start = pe_overlay_start(path)
+    if not start:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(min(start, 8 << 20))
+            f.seek(start)
+            overlay = f.read(1 << 20)
+    except OSError:
+        return ""
+    if INNO_TABLE_SIG in head:
+        return "inno"
+    if _NSIS_SIG in overlay:
+        return "nsis"
+    if _7Z_SIG in overlay:
+        return "sfx7z"
+    return ""
 
 
 # ---------------------------------------------------------------- heurísticas estáticas
@@ -715,21 +825,28 @@ def _entropy(data: bytes) -> float:
     return -sum(c / n * math.log2(c / n) for c in counts if c)
 
 
-# (regex, título, pontos, severidade, extensões onde vale (None = todas))
-_SCRIPT_RULES: list[tuple[str, str, int, str, set | None]] = [
-    (r"-e[a-z]{0,15}\s+[A-Za-z0-9+/=]{20,}|frombase64string", "Comando codificado em Base64", 15, "medium", None),
-    (r"invoke-expression|\biex\b", "Execução dinâmica de código (PowerShell)", 10, "medium", None),
-    (r"\b(eval|execute|executeglobal)\s*\(", "Execução dinâmica de código", 10, "medium", {".vbs", ".vbe", ".wsf", ".wsh", ".hta"}),
+# (regex, título, pontos, severidade, extensões onde vale (None = todas), etiqueta de capacidade)
+_SCRIPT_RULES: list[tuple[str, str, int, str, set | None, str]] = [
+    (r"-e[a-z]{0,15}\s+[A-Za-z0-9+/=]{20,}|frombase64string", "Comando codificado em Base64", 15, "medium", None, "comando_codificado"),
+    (r"invoke-expression|\biex\b", "Execução dinâmica de código (PowerShell)", 10, "medium", None, "execucao_dinamica"),
+    (r"\b(eval|execute|executeglobal)\s*\(", "Execução dinâmica de código", 10, "medium", {".vbs", ".vbe", ".wsf", ".wsh", ".hta"}, "execucao_dinamica"),
     (r"downloadstring|downloadfile|invoke-webrequest|\biwr\b|urldownloadtofile|certutil.*-urlcache|bitsadmin.*/transfer",
-     "Baixa arquivos da internet", 15, "medium", None),
+     "Baixa arquivos da internet", 15, "medium", None, "baixa_da_internet"),
     (r"vssadmin.*delete\s+shadows|wmic.*shadowcopy.*delete|bcdedit.*(recoveryenabled|ignoreallfailures)",
-     "Apaga cópias de segurança do Windows", 90, "critical", None),
-    (r"set-mppreference.*disable|disablerealtimemonitoring|disableantispyware", "Desativa a proteção do Defender", 90, "critical", None),
-    (r"add-mppreference.*exclusion|set-mppreference.*exclusion", "Cria exclusão no Defender", 45, "high", None),
-    (r"net\s+user\s+\S+\s+\S+\s+/add", "Cria usuário no Windows", 85, "critical", None),
-    (r"schtasks.*/create|reg\s+add.*\\run\b|currentversion\\run", "Cria persistência (inicia com o Windows)", 10, "medium", None),
-    (r"\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup", "Escreve na pasta Inicializar", 15, "medium", None),
-    (r"image file execution options", "Sequestra programas (IFEO)", 40, "high", None),
+     "Apaga cópias de segurança do Windows", 90, "critical", None, "apaga_backups"),
+    (r"set-mppreference.*disable|disablerealtimemonitoring|disableantispyware", "Desativa a proteção do Defender", 90, "critical", None, "desliga_defender"),
+    (r"add-mppreference.*exclusion|set-mppreference.*exclusion", "Cria exclusão no Defender", 45, "high", None, "exclusao_defender"),
+    (r"net\s+user\s+\S+\s+\S+\s+/add", "Cria usuário no Windows", 85, "critical", None, "cria_usuario"),
+    (r"schtasks.*/create|reg\s+add.*\\run\b|currentversion\\run", "Cria persistência (inicia com o Windows)", 10, "medium", None, "persistencia"),
+    (r"\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup", "Escreve na pasta Inicializar", 15, "medium", None, "persistencia"),
+    (r"image file execution options", "Sequestra programas (IFEO)", 40, "high", None, "sequestro_ifeo"),
+    (RX_DRIVER_SIGNING, "Desliga a verificação de assinatura de drivers (TESTSIGNING/NOINTEGRITYCHECKS)", 45, "high", None,
+     "desliga_assinatura_drivers"),
+    (RX_VBS_OFF, "Desliga a segurança baseada em virtualização (VBS/HVCI) ou o hipervisor", 45, "high", None, "desliga_vbs"),
+    (RX_KERNEL_DRIVER, "Instala driver de kernel", 40, "high", None, "instala_driver_kernel"),
+    (RX_HOSTS_WRITE, "Escreve no arquivo hosts", 20, "medium", None, "edita_hosts"),
+    (RX_STOP_SERVICES, "Para ou desativa serviços do Windows", 10, "medium", None, "para_servicos"),
+    (RX_AI_DIRECTED, "Texto dirigido a assistente de IA", 20, "medium", None, "texto_para_ia"),
 ]
 
 
@@ -766,12 +883,17 @@ def analyze_text(text: str, name: str, ext: str, strong_only: bool = False) -> l
     """Aplica as regras ao texto original e a uma versão sem os escapes mais comuns de ofuscação (^ e `)."""
     variants = (text, text.replace("^", "").replace("`", "").replace('"', ""))
     out, seen = _obfuscation(text, name, strong_only, ext), set()
-    for pattern, title, pts, sev, exts in _SCRIPT_RULES:
+    for pattern, title, pts, sev, exts, cap in _SCRIPT_RULES:
         if title in seen or (exts and ext not in exts) or (strong_only and pts < 35):
             continue
-        if any(re.search(pattern, v, re.I) for v in variants):
-            seen.add(title)
-            out.append(Finding("static", f"{name}: {title}", "", pts, sev))
+        for v in variants:
+            m = re.search(pattern, v, re.I)
+            if m:
+                seen.add(title)
+                # só a linha (do texto original quando casou nele): o trecho casado é texto da amostra e não entra no relatório
+                line = v.count("\n", 0, m.start()) + 1
+                out.append(Finding("static", f"{name}: {title}", f"Linha {line}." if v is text else "", pts, sev, cap=cap))
+                break
     return out
 
 
