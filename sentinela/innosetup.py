@@ -4,12 +4,13 @@ O cabeçalho é lido aqui, sem ferramenta de terceiro, porque é ele que diz o q
 comandos da seção [Run], chaves de registro, URLs e referências a dados externos ({src}). O CONTEÚDO dos arquivos só sai
 pelo innoextract (componente assinado no manifesto). Nada do instalador é executado.
 
-Formato (confirmado na prática em 5.5.0; outras versões só são aceitas quando todos os CRCs conferem):
-  * tabela de offsets nos recursos do carregador: assinatura INNO_TABLE_SIG, depois 8 inteiros de 32 bits
-    (versão, tamanho total, offset/tamanho/CRC do setup.e32, offset do cabeçalho, offset dos dados, CRC da tabela);
-  * no offset do cabeçalho: 64 bytes com "Inno Setup Setup Data (x.y.z)" e, em seguida, um bloco = CRC32 + tamanho +
-    flag de compressão, dividido em sub-blocos de até 4096 bytes, cada um com o próprio CRC32; conteúdo em LZMA1
-    (5 bytes de propriedades + fluxo cru).
+Formato (confirmado em instaladores reais 5.5.0, 6.1.0, 6.4.3, 6.6.1 e 6.7.0; nada é aceito sem os CRCs conferirem):
+  * tabela de offsets nos recursos do carregador: assinatura INNO_TABLE_SIG e revisão. Revisão 1 = inteiros de 32 bits
+    (tamanho total, offset/tamanho/CRC do setup.e32, offset do cabeçalho, offset dos dados, CRC da tabela); revisão 2
+    (Inno 6.5+) = os mesmos campos com offsets de 64 bits;
+  * no offset do cabeçalho: 64 bytes com "Inno Setup Setup Data (x.y.z)"; no 6.5+, CRC32 + 49 bytes de criptografia (o
+    primeiro diz se há senha); em seguida, um bloco = CRC32 + tamanho (32 bits; 64 no 6.7) + flag de compressão, dividido
+    em sub-blocos de até 4096 bytes, cada um com o próprio CRC32; conteúdo em LZMA1 (5 bytes de propriedades + fluxo cru).
 """
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ MAX_HEADER_STORED = 16 << 20  # bloco do cabeçalho, comprimido
 MAX_HEADER_BYTES = 8 << 20    # cabeçalho descomprimido (teto contra bomba)
 MAX_STRINGS = 20000
 MAX_LIST = 200
-TESTED = ("5.5.",)            # versões em que o formato foi conferido em amostra real
+TESTED = ("5.5.", "6.1.", "6.4.", "6.6.", "6.7.")   # versões em que o formato foi conferido em instalador real
+ENC_HEADER = 49               # TSetupEncryptionHeader (Inno 6.5+)
 
 _ID = re.compile(rb"Inno Setup Setup Data \((\d+\.\d+\.\d+[a-z]?)\)( \(u\))?")
 _URL = re.compile(r"(?i)\b(?:https?|ftp)://[^\s\"'<>{}|\\^`]{3,200}")
@@ -50,6 +52,7 @@ class InnoHeader:
     version: str = ""
     unicode: bool = False
     tested: bool = False
+    encrypted: bool = False      # conteúdo cifrado com senha (só o 6.5+ declara isso fora do bloco)
     strings: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)       # destinos ({app}\..., {tmp}\..., {sys}\...)
     registry: list[str] = field(default_factory=list)
@@ -82,14 +85,17 @@ def _lzma1(raw: bytes, limit: int) -> bytes:
 def _read_block(f, off: int, file_size: int) -> bytes:
     """Bloco com CRC por sub-bloco. Qualquer CRC errado = arquivo corrompido ou formato que não é este: recusa."""
     f.seek(off)
-    hdr = f.read(9)
-    if len(hdr) < 9:
-        raise InnoError("bloco truncado")
-    hcrc, stored, compressed = struct.unpack("<IIB", hdr)
-    if zlib.crc32(hdr[4:9]) & 0xFFFFFFFF != hcrc:
+    hdr = f.read(13)
+    for fmt, n in (("<IB", 5), ("<QB", 9)):   # tamanho em 32 bits, ou 64 a partir do 6.7
+        if len(hdr) >= 4 + n and zlib.crc32(hdr[4:4 + n]) == struct.unpack_from("<I", hdr)[0]:
+            stored, compressed = struct.unpack_from(fmt, hdr, 4)
+            start = off + 4 + n
+            break
+    else:
         raise InnoError("CRC do cabeçalho do bloco não confere")
-    if stored > MAX_HEADER_STORED or off + 9 + stored > file_size or compressed > 1:
+    if stored > MAX_HEADER_STORED or start + stored > file_size or compressed > 1:
         raise InnoError("tamanho do bloco fora do limite")
+    f.seek(start)
     body = f.read(stored)
     raw, pos = bytearray(), 0
     while pos < len(body):
@@ -112,20 +118,18 @@ def _strings(blob: bytes) -> list[str]:
     """Textos imprimíveis (UTF-16LE e ASCII/Latin-1), na ordem em que aparecem, sem repetição, com teto."""
     found: list[tuple[int, str]] = []
 
-    def trimmed(start: int, raw: bytes) -> bytes:
+    def trimmed(start: int, raw: bytes, width: int) -> bytes:
         # Os campos são precedidos pelo tamanho (32 bits). Um byte de tamanho imprimível ("L\0\0\0") gruda no fim do texto
-        # anterior; o prefixo do próprio texto diz onde ele termina de verdade.
-        if start >= 4:
-            n = struct.unpack_from("<I", blob, start - 4)[0]
-            if 0 < n <= len(raw):
-                return raw[:n]
+        # anterior; o prefixo do próprio texto diz onde ele termina de verdade. Só corta esse ÚNICO caractere: no script
+        # compilado o prefixo conta caracteres, não bytes, e cortar por ele perderia metade do texto.
+        if start >= 4 and struct.unpack_from("<I", blob, start - 4)[0] == len(raw) - width:
+            return raw[:-width]
         return raw
 
     for m in re.finditer(rb"(?:[\x20-\x7e\xa0-\xff]\x00){4,}", blob):
-        raw = trimmed(m.start(), m.group())
-        found.append((m.start(), raw[: len(raw) // 2 * 2].decode("utf-16le", "replace")))
+        found.append((m.start(), trimmed(m.start(), m.group(), 2).decode("utf-16le", "replace")))
     for m in re.finditer(rb"[\x20-\x7e\xa0-\xff]{4,}", blob):
-        found.append((m.start(), trimmed(m.start(), m.group()).decode("latin-1")))
+        found.append((m.start(), trimmed(m.start(), m.group(), 1).decode("latin-1")))
     found.sort()
     seen, out = set(), []
     for _, s in found:
@@ -143,11 +147,16 @@ def read_header(path: Path) -> InnoHeader:
     with open(path, "rb") as f:
         head = f.read(MAX_LOADER_SCAN)
         t = head.find(INNO_TABLE_SIG)
-        if t < 0 or t + 44 > len(head):
+        if t < 0 or t + 64 > len(head):
             raise InnoError("tabela de offsets do Inno Setup não encontrada")
-        _ver, _total, _exe_off, _exe_usize, _exe_crc, hdr_off, _data_off, tcrc = struct.unpack_from("<8I", head, t + 12)
-        if zlib.crc32(head[t:t + 40]) & 0xFFFFFFFF != tcrc:
-            raise InnoError("CRC da tabela de offsets não confere (formato de outra versão ou arquivo alterado)")
+        # (bytes cobertos pelo CRC, posição e formato do offset do cabeçalho) por revisão da tabela
+        layout = {1: (40, 32, "<I"), 2: (60, 40, "<Q")}.get(struct.unpack_from("<I", head, t + 12)[0])
+        if not layout:
+            raise InnoError("revisão da tabela de offsets desconhecida")
+        covered, pos, fmt = layout
+        if zlib.crc32(head[t:t + covered]) != struct.unpack_from("<I", head, t + covered)[0]:
+            raise InnoError("CRC da tabela de offsets não confere (arquivo alterado)")
+        hdr_off = struct.unpack_from(fmt, head, t + pos)[0]
         if not 0 < hdr_off < size - 64:
             raise InnoError("offset do cabeçalho fora do arquivo")
         f.seek(hdr_off)
@@ -155,9 +164,16 @@ def read_header(path: Path) -> InnoHeader:
         m = _ID.match(ident)
         if not m:
             raise InnoError("identificação do cabeçalho não reconhecida")
-        h = InnoHeader(version=m.group(1).decode(), unicode=bool(m.group(2)))
+        h = InnoHeader(version=m.group(1).decode(), unicode=bool(m.group(2)) or int(m.group(1).split(b".")[0]) >= 6)
         h.tested = h.version.startswith(TESTED)
-        blob = _read_block(f, hdr_off + 64, size)
+        off = hdr_off + 64
+        enc = f.read(4 + ENC_HEADER)
+        if len(enc) == 4 + ENC_HEADER and zlib.crc32(enc[4:]) == struct.unpack_from("<I", enc)[0]:
+            h.encrypted = enc[4] != 0
+            if enc[4] == 2:
+                raise InnoError("cabeçalho cifrado com senha")
+            off += len(enc)
+        blob = _read_block(f, off, size)
     h.strings = _strings(blob)
     for s in h.strings:
         for u in _URL.findall(s):
@@ -212,7 +228,12 @@ def header_findings(path: Path, label: str) -> list[Finding]:
                    ("" if h.tested else "Versão não testada no leitor de cabeçalho; os CRCs conferem, então o conteúdo lido é o "
                     "do arquivo, mas a lista pode estar incompleta. ") +
                    f"{len(h.files)} destino(s), {len(h.registry)} chave(s) de registro, {len(h.urls)} URL(s).", 0, "info")]
-    out += analyze_text(command_text(h), name, ".iss")
+    rules = analyze_text(command_text(h), name, ".iss")
+    for f in rules:   # número de linha de um texto remontado aqui não diz nada a quem lê
+        f.detail = "Texto presente nas instruções do instalador; não dá para saber se a condição para executar é atendida."
+    out += rules
+    if h.encrypted:
+        out.append(gap(f"{label}: conteúdo do instalador cifrado com senha", "Só o cabeçalho pôde ser lido.", cap="conteudo_cifrado"))
     active = [p for p in h.files if p.lower().endswith(_ACTIVE_EXT)]
     if active:
         out.append(Finding("archive", f"{label}: grava {len(active)} arquivo(s) executáveis/scripts",
@@ -222,7 +243,7 @@ def header_findings(path: Path, label: str) -> list[Finding]:
     n, total = external_data(path, h)
     if n:
         out.append(gap(f"{n} arquivo(s) ({human_size(total)}) em formato próprio do instalador não inspecionados",
-                       "O instalador lê esses dados de fora dele ({src}). Só seriam vistos executando a instalação completa."))
+                       "O instalador lê esses dados de fora dele ({src}). Só seriam vistos executando a instalação completa.", cap="dados_externos"))
     return out
 
 
@@ -245,9 +266,9 @@ def extract(src: Path, dest: Path, cancelled=lambda: False) -> ExtractResult:
         return r
     with comp.PinnedRun(st, spec) as run:
         exe = run.exe(spec["exes"]["extract"])
-        failed, text = run_extractor([exe, "--extract", "--silent", "--output-dir", str(dest), str(src)], dest, cancelled, r)
+        failed, text = run_extractor([exe, "--extract", "--silent", "--no-extract-unknown", "--output-dir", str(dest), "--", str(src)], dest, cancelled, r)
     if failed:
-        if "not a supported inno setup" in text or "unsupported" in text:
+        if any(k in text for k in ("not a supported inno setup", "could not determine setup data version", "unexpected setup data version")):
             r.missing_tool = "Versão do Inno Setup não suportada pelo innoextract."
         elif "password" in text or "encrypt" in text:
             r.encrypted = True

@@ -129,7 +129,13 @@ def run_round15(ctx) -> None:
               and h.urls == ["https://example.invalid/update"] and h.src_refs == ["data-*.bin"], f"{h.registry} {h.urls} {h.src_refs}")
     except innosetup.InnoError as e:
         check("I2 cabeçalho lido", False, str(e))
-    sr, fin, v = ctx.analyze(inno)
+    # sem o componente, qualquer que seja o estado deste computador
+    real_manifest = innosetup.comp.load_bundled_manifest
+    innosetup.comp.load_bundled_manifest = lambda *a, **k: {"components": {}}
+    try:
+        sr, fin, v = ctx.analyze(inno)
+    finally:
+        innosetup.comp.load_bundled_manifest = real_manifest
     byc = {f.cap for f in fin}
     titles = " | ".join(f.title for f in fin)
     check("I3 instalador Inno vira contêiner", sr.installer == "inno" and not sr.is_archive)
@@ -144,9 +150,9 @@ def run_round15(ctx) -> None:
     bad = make_inno(ctx, "setup_inno_crc15.exe", run_strings, corrupt=True)
     fs = innosetup.header_findings(bad, bad.name)
     check("I4 CRC errado => lacuna, sem tentar ler", len(fs) == 1 and fs[0].gap and "não lido" in fs[0].title, str([f.title for f in fs]))
-    new = make_inno(ctx, "setup_inno64_15.exe", run_strings, version="6.4.0")
+    new = make_inno(ctx, "setup_inno64_15.exe", run_strings, version="6.3.0")
     fs = innosetup.header_findings(new, new.name)
-    check("I4 versão não testada: lida (CRCs conferem) e avisada", any("6.4.0" in f.title and "não testada" in f.detail for f in fs)
+    check("I4 versão não testada: lida (CRCs conferem) e avisada", any("6.3.0" in f.title and "não testada" in f.detail for f in fs)
           and any(f.cap == "desliga_assinatura_drivers" for f in fs))
     bomb = make_inno(ctx, "setup_inno_bomb15.exe", [], raw_header=b"\0" * (innosetup.MAX_HEADER_BYTES + 4096))
     fs = innosetup.header_findings(bomb, bomb.name)

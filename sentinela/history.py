@@ -9,6 +9,7 @@ import os
 import secrets
 import time
 
+from . import evidence as ev
 from . import procscan as ps
 from .config import DATA_DIR
 
@@ -43,10 +44,13 @@ def _save(entries: list[dict]) -> None:
     tmp = _path().with_suffix(".tmp")
     tmp.write_text(json.dumps(entries, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, _path())
+    ev.prune({e["id"] for e in entries})   # a evidência vive exatamente enquanto a entrada viver (remover, limpar ou sair das 10)
 
 
-def record(kind: str, title: str, level: str, headline: str, score: int, summary: str, report_text: str, duration: float = 0.0, detail: str = "") -> dict | None:
-    """Acrescenta uma análise ao histórico (mantém só as MAX_ENTRIES mais recentes). Nunca lança: falha de disco não pode derrubar a análise."""
+def record(kind: str, title: str, level: str, headline: str, score: int, summary: str, report_text: str, duration: float = 0.0, detail: str = "",
+           evidence: tuple[dict, dict] | None = None) -> dict | None:
+    """Acrescenta uma análise ao histórico (mantém só as MAX_ENTRIES mais recentes). Nunca lança: falha de disco não pode derrubar a análise.
+    evidence = (documento de evidence.build, trechos) é gravado com o mesmo id."""
     if kind not in KINDS:
         return None
     try:
@@ -55,6 +59,8 @@ def record(kind: str, title: str, level: str, headline: str, score: int, summary
              "report": ps.redact(report_text)[:MAX_REPORT]}
         entries = [e] + _load()
         _save(entries[:MAX_ENTRIES])
+        if evidence:
+            ev.save(e["id"], *evidence)
         return e
     except (OSError, ValueError, TypeError):
         return None

@@ -319,6 +319,15 @@ class VirusTotal:
         return result
 
 
+def vt_reputation(res: dict) -> dict:
+    """Números do VirusTotal por classe de rótulo (só contagens, nenhum texto de terceiros)."""
+    if "error" in res or not res.get("found"):
+        return {"consultado": "error" not in res, "conhecido": False}
+    hits = [v.get("result") or "" for v in res["engines"].values() if v.get("category") in ("malicious", "suspicious")]
+    total = sum(res["stats"].get(k, 0) for k in ("malicious", "suspicious", "harmless", "undetected"))
+    return {"consultado": True, "conhecido": True, "deteccoes": len(hits), "motores": total, "classes": label_counts(hits)}
+
+
 def vt_findings(res: dict, label: str, executable: bool) -> tuple[list[Finding], str]:
     """Converte o resultado do VT em achados ponderados. Retorna (achados, resumo curto)."""
     pre = f"{label}: " if label else ""
@@ -895,6 +904,18 @@ def analyze_text(text: str, name: str, ext: str, strong_only: bool = False) -> l
                 out.append(Finding("static", f"{name}: {title}", f"Linha {line}." if v is text else "", pts, sev, cap=cap))
                 break
     return out
+
+
+EXCERPT_EXT = SCRIPT_EXT | {".reg", ".inf", ".sct", ".url", ".py", ".pyw", ".sh", ".psm1", ".psd1", ".nsi"}
+
+
+def script_excerpt(path: Path, limit: int) -> tuple[str, bool]:
+    """(começo do texto do script, texto retido). Retido = tem frase dirigida a IA em qualquer ponto inspecionado: não sai trecho."""
+    with open(path, "rb") as f:
+        text = _decode_text(f.read(2 << 20))
+    if re.search(RX_AI_DIRECTED, text, re.I) or re.search(RX_AI_DIRECTED, text.replace("^", "").replace("`", "").replace('"', ""), re.I):
+        return "", True
+    return text[:limit], False
 
 
 def analyze_pe(path: Path) -> list[Finding]:

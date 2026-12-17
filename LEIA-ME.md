@@ -9,7 +9,7 @@ Analisa jogos, mods e arquivos baixados **antes** de você abrir, com poucos fal
 ## Menu (v1.7)
 
 - **Scan** agrupa as formas de analisar, numa segunda barra: **Arquivos**, **Processos**, **Rede** e **Computador**. O item "Scan" volta à última opção que você usou.
-- **Histórico** mostra as **últimas 10 análises de todos os tipos**, com data, duração, veredito e o **relatório** de cada uma (ver, salvar como .txt, remover, limpar tudo). Fica só neste computador, e os relatórios já são guardados com seu nome de usuário e possíveis segredos escondidos.
+- **Histórico** mostra as **últimas 10 análises de todos os tipos**, com data, duração, veredito e o **relatório** de cada uma (ver, salvar como .txt, remover, limpar tudo). Fica só neste computador, e os relatórios já são guardados com seu nome de usuário e possíveis segredos escondidos. Cada análise de arquivo guarda também uma **evidência** em `%APPDATA%\Sentinela\evidencias` (achados, lista de arquivos com SHA-256 e o começo dos scripts); ela é apagada junto com a análise.
 - **Componentes** guia a instalação das ferramentas de terceiros (ex.: ClamAV).
 - Durante uma análise dá para **navegar pelo app**, mas nada novo é iniciado (os botões ficam travados e aparece um aviso). Um "◌" na aba mostra a tarefa rodando e um "●" mostra que terminou enquanto você estava em outra aba. As telas de progresso mostram uma sentinela animada e o tempo decorrido.
 
@@ -49,6 +49,7 @@ Analisa jogos, mods e arquivos baixados **antes** de você abrir, com poucos fal
 - O aviso do SmartScreen só significa "sem assinatura ou pouca reputação": aqui é **um sinal fraco** (+10).
 - Detecções genéricas (`Heur`, `Generic`, `Unsafe`, `!ml`) de poucos antivírus viram **"provável falso positivo"**; nomes de família (AgentTesla, RedLine, Lumma…) **não** são tratados como genéricos.
 - Muitas detecções genéricas (trainer compactado) dão **Atenção**, não Perigoso.
+- Em **instalador com assinatura válida**, sinais fracos sobre o que há dentro dele viram informação (a assinatura cobre o conteúdo). Achado grave continua pontuando, e dados ao lado do instalador continuam como *Não verificado*.
 - Créditos a favor (assinatura, VirusTotal limpo, Defender) têm **teto de 20 pontos** e nunca anulam um achado grave.
 - Zips de jogos HTML5/Electron (`package.json`, `.html` + `.js`) não são tratados como scripts maliciosos por usar `eval()`.
 - Arquivos internos desconhecidos no VirusTotal pesam **uma vez só** (+3), não por arquivo: um mod com várias DLLs novas não vira "Atenção" por isso.
@@ -121,9 +122,9 @@ Fica de 1 minuto até "até eu parar" observando as conexões **deste computador
 
 ## Componentes de terceiros (aba "Componentes")
 
-Nada de terceiros vem no instalador. A aba **Componentes** explica o que baixar (ex.: ClamAV, a 2ª opinião de antivírus), abre a página oficial e **marca sozinha** o item quando ele está instalado e íntegro. Ao **importar** o pacote o Sentinela confere: assinatura GPG com o fingerprint fixado, SHA-256 do manifesto, e **cada arquivo** extraído (nenhum a mais, nenhum alterado). Na hora de usar, roda de uma cópia privada travada. A lista de componentes é assinada (com número de série contra versões antigas e lista de revogação). Limite: malware que já roda como o seu usuário pode alterar o próprio Sentinela.
+Nada de terceiros vem no instalador. A aba **Componentes** explica o que baixar (ex.: ClamAV, a 2ª opinião de antivírus, e innoextract, que abre instaladores Inno Setup sem executá-los), abre a página oficial e **marca sozinha** o item quando ele está instalado e íntegro. Ao **importar** o pacote o Sentinela confere: assinatura GPG com o fingerprint fixado, SHA-256 do manifesto, e **cada arquivo** extraído (nenhum a mais, nenhum alterado). Na hora de usar, roda de uma cópia privada travada. A lista de componentes é assinada (com número de série contra versões antigas e lista de revogação). Limite: malware que já roda como o seu usuário pode alterar o próprio Sentinela.
 
-**Chave de assinatura (mantenedor):** a lista é assinada com uma chave Ed25519 de **release**, cifrada com senha e guardada fora do PC. Criar uma vez: `python tools\make_release_key.py` (pede a senha no terminal e imprime a chave pública, que vai em `MANIFEST_PUBKEYS` em `sentinela/components.py`). Reassinar o manifesto atual (troca de chave ou novo serial): `python tools\make_manifest.py --resign --serial N`. Chave sem senha é recusada (só `--dev`, para testes), e o `installer\build.py` se recusa a gerar instalador enquanto o app ainda confiar na chave de desenvolvimento (para um build local de teste: `SENT_ALLOW_DEV_KEY=1`).
+**Chave de assinatura (mantenedor):** a lista é assinada com uma chave Ed25519 de **release**, cifrada com senha e guardada fora do PC. Criar uma vez: `python tools\make_release_key.py` (pede a senha no terminal e imprime a chave pública, que vai em `MANIFEST_PUBKEYS` em `sentinela/components.py`). Reassinar o manifesto atual (troca de chave ou novo serial): `python tools\make_manifest.py --resign --serial N`. Incluir ou atualizar um componente: `python tools\make_manifest.py --component innoextract --zip <zip> --sig <zip.sig> --serial N` (os outros componentes são preservados; `--dry-run` só mostra). Chave sem senha é recusada (só `--dev`, para testes), e o `installer\build.py` se recusa a gerar instalador enquanto o app ainda confiar na chave de desenvolvimento (para um build local de teste: `SENT_ALLOW_DEV_KEY=1`).
 
 ## Testes
 
@@ -141,6 +142,8 @@ sentinela/
   pipeline.py  orquestra as etapas (extração recursiva, VirusTotal, Defender, assinaturas) e a limpeza
   checks.py    hash, VirusTotal, Defender, assinatura, extração, heurísticas por tipo de arquivo
   scoring.py   pontuação, lacunas, veredito e regras/saneamento do relatório do sandbox
+  innosetup.py lê o cabeçalho de instaladores Inno Setup e extrai pelo innoextract
+  evidence.py  evidência estruturada (JSON) e a seção "O que este arquivo exige do sistema"
   sandbox.py   gera o .wsb, inicia, acompanha e coleta (leituras limitadas)
   procscan.py  verificação de processos em execução (coleta, regras, amostragem, ações)
   ui_procs.py  tela "Processos"

@@ -13,7 +13,7 @@ from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QFontMetrics
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
-from . import __version__, sandbox
+from . import __version__, evidence, sandbox
 from .checks import CREATE_NO_WINDOW, KIND_LABEL, find_mpcmdrun, hash_file, human_size
 from .config import Settings
 from .pipeline import Analyzer, Candidate, SandboxResult, StaticResult
@@ -1029,6 +1029,19 @@ class ResultPage(QWidget):
         for f in items:
             self.list.addWidget(FindingCard(f))
 
+    def _requirements(self, findings: list[Finding]) -> None:
+        t = lbl(evidence.SYSTEM_TITLE.upper(), 11, 700, MUTED)
+        t.setContentsMargins(2, 8, 0, 0)
+        self.list.addWidget(t)
+        box = card("cardAlt")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(17, 11, 14, 11)
+        v.setSpacing(4)
+        found = evidence.system_requirements(findings)
+        for line in evidence.requirement_lines(findings):
+            v.addWidget(lbl(line, 13, 600 if line in found else 400, TEXT if line in found else MUTED, True))
+        self.list.addWidget(box)
+
     def show_result(self, sr: StaticResult, sbr: SandboxResult | None, verdict: Verdict, freed: int, shot: QPixmap | None,
                     sandbox_ok: bool, can_force: bool, findings: list[Finding]) -> None:
         color = LEVEL_COLOR[verdict.level]
@@ -1083,6 +1096,7 @@ class ResultPage(QWidget):
         gaps = [f for f in findings if f.gap]
         good = [f for f in findings if f.points < 0]
         info = [f for f in findings if f.points == 0 and not f.gap]
+        self._requirements(findings)
         self._section("Pontos de atenção", risk)
         self._section("Não verificado (por isso o veredito é cauteloso)", [f for f in gaps if f.points <= 0])
         self._section("A favor do arquivo", good)
@@ -1103,7 +1117,8 @@ class ResultPage(QWidget):
 def build_report(sr: StaticResult, sbr: SandboxResult | None, v: Verdict, findings: list[Finding]) -> str:
     lines = ["RELATÓRIO SENTINELA", "=" * 60, f"Arquivo : {sr.path}", f"Tipo    : {KIND_LABEL.get(sr.kind, sr.kind)} · {human_size(sr.size)}",
              f"SHA-256 : {sr.hashes.get('sha256')}", f"MD5     : {sr.hashes.get('md5')}", "",
-             f"VEREDITO: {v.headline.upper()} ({v.score}/100)", v.summary, ""]
+             f"VEREDITO: {v.headline.upper()} ({v.score}/100)", v.summary, "",
+             evidence.SYSTEM_TITLE.upper(), "-" * 60, *(f"- {x}" for x in evidence.requirement_lines(findings)), ""]
     for title, sel in (("PONTOS DE ATENÇÃO", lambda f: f.points > 0), ("NÃO VERIFICADO", lambda f: f.gap and f.points <= 0),
                        ("A FAVOR", lambda f: f.points < 0), ("INFORMAÇÕES", lambda f: f.points == 0 and not f.gap)):
         items = [f for f in findings if sel(f)]
@@ -1416,7 +1431,8 @@ class MainWindow(QMainWindow):
         try:
             from . import history as _hist
             _hist.record("files", sr.path.name, verdict.level, verdict.headline, verdict.score, verdict.summary, build_report(sr, sbr, verdict, findings),
-                         self.progress.elapsed.seconds(), KIND_LABEL.get(sr.kind, sr.kind))
+                         self.progress.elapsed.seconds(), KIND_LABEL.get(sr.kind, sr.kind),
+                         evidence=(evidence.build(sr, sbr, verdict, findings), sr.excerpts))
         except Exception:  # noqa: BLE001  o histórico nunca pode quebrar a análise
             pass
         self._show_files(self.result)

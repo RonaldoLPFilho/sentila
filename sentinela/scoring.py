@@ -25,6 +25,7 @@ class Finding:
     gap: bool = False    # uma verificação esperada não foi feita / ficou incompleta
     trust: bool = False  # evidência positiva que sustenta "Seguro"
     cap: str = ""        # etiqueta de capacidade ("desliga_vbs", "persistencia"…): o que o arquivo exige/pretende fazer no sistema
+    file: str = ""       # caminho (na árvore da análise) do arquivo a que o achado se refere; vazio = a amostra como um todo
 
 
 @dataclass
@@ -41,8 +42,8 @@ class Recommendation:
     reason: str
 
 
-def gap(title: str, detail: str = "", stage: str = "gap") -> Finding:
-    return Finding(stage, title, detail, 0, "info", gap=True)
+def gap(title: str, detail: str = "", stage: str = "gap", cap: str = "") -> Finding:
+    return Finding(stage, title, detail, 0, "info", gap=True, cap=cap)
 
 
 def compute_score(findings: list[Finding]) -> int:

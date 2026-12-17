@@ -165,7 +165,7 @@ class ComponentsPage(QWidget):
         root.setContentsMargins(40, 26, 40, 22)
         root.setSpacing(12)
         root.addWidget(lbl("Componentes", 24, 700))
-        root.addWidget(lbl("Ferramentas de terceiros que o Sentinela usa na verificação do computador. Nada vem junto com o instalador: você baixa "
+        root.addWidget(lbl("Ferramentas de terceiros que o Sentinela usa nas verificações. Nada vem junto com o instalador: você baixa "
                            "da fonte oficial e o Sentinela confere a assinatura, o hash e cada arquivo antes de usar. O marcador ao lado de cada "
                            "item é automático.", 13, 400, MUTED, True))
         self.summary = lbl("", 13, 600, TEXT, True)
@@ -277,7 +277,7 @@ class ComponentsPage(QWidget):
             if not sg:
                 return
             sigp = Path(sg)
-        key_bytes = self._key_bytes(c)
+        key_bytes = comp.vendor_key(c)
         if key_bytes is None:
             QMessageBox.warning(self, "Sentinela", "A chave pública do fornecedor não está disponível neste app. Reinstale o Sentinela.")
             return
@@ -315,14 +315,6 @@ class ComponentsPage(QWidget):
             m.setTextFormat(Qt.PlainText)
             m.exec()
         self.refresh()
-
-    @staticmethod
-    def _key_bytes(c: dict) -> bytes | None:
-        # chave pública do fornecedor distribuída com o app; o que vale é o fingerprint pinado no manifesto assinado
-        try:
-            return (Path(__file__).with_name("keys") / "talos_clamav_key.asc").read_bytes()
-        except OSError:
-            return None
 
     def _remove(self, name: str) -> None:
         m = QMessageBox(QMessageBox.Question, "Sentinela", "Remover este componente do Sentinela? (Não afeta outros programas.)", parent=self)

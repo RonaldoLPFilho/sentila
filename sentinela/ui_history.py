@@ -122,7 +122,7 @@ class HistoryPage(QWidget):
         top.addWidget(self.b_clear, 0, Qt.AlignTop)
         root.addLayout(top)
         root.addWidget(lbl("Guarda as últimas 10 análises de todos os tipos (arquivo, processos, rede e computador), com o relatório de cada uma. Fica só neste "
-                           "computador e os relatórios já são salvos com seu nome de usuário e possíveis segredos escondidos.", 12, 400, MUTED, True))
+                           "computador e os relatórios já são salvos com seu nome de usuário e possíveis segredos escondidos. Nas análises de arquivo, guarda também a lista de arquivos vistos e o começo dos scripts; remover a análise apaga tudo.", 12, 400, MUTED, True))
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)

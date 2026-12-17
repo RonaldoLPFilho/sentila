@@ -172,6 +172,17 @@ def tree_matches(root: Path, expected: dict[str, str]) -> tuple[bool, str]:
 
 # ---------------------------------------------------------------- instalação a partir de um pacote baixado pelo usuário
 
+def vendor_key(comp: dict) -> bytes | None:
+    """Chave pública do fornecedor distribuída com o app. Só localiza o arquivo: o que vale é o fingerprint pinado no manifesto assinado."""
+    name = str((comp.get("archive") or {}).get("key_file", "talos_clamav_key.asc"))
+    if not re.fullmatch(r"[a-z0-9_]+\.asc", name):
+        return None
+    try:
+        return (Path(__file__).with_name("keys") / name).read_bytes()
+    except OSError:
+        return None
+
+
 def verify_package(spec: dict, archive: Path, sig: bytes, key_bytes: bytes, manifest: dict) -> tuple[bool, str]:
     """spec = manifest['components'][nome]['archive']. Confere tamanho, SHA-256 do manifesto, GPG com fingerprint pinado e revogação."""
     try:

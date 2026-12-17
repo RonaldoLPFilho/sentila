@@ -9,11 +9,11 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import innosetup, sandbox
-from .checks import (EXEC_KINDS, INSPECT_EXT, INSTALLER_LABEL, KIND_LABEL, MAX_EXTRACT_BYTES, MAX_FILES, SOFT_CODE_EXT, VirusTotal, analyze_content, analyze_pe, analyze_soft,
+from . import evidence, innosetup, sandbox
+from .checks import (EXCERPT_EXT, EXEC_KINDS, INSPECT_EXT, INSTALLER_LABEL, KIND_LABEL, MAX_EXTRACT_BYTES, MAX_FILES, SOFT_CODE_EXT, VirusTotal, analyze_content, analyze_pe, analyze_soft,
                      av_blocked, check_signatures, classify, defender_scan, dir_size, extract_archive, hash_file, human_size,
                      is_active_content, is_inert, label_counts, label_summary, list_7z, name_tricks, origin_check, publisher, sniff_installer,
-                     sniff_magic, analyze_text, _decode_text, vt_findings)
+                     sniff_magic, analyze_text, _decode_text, script_excerpt, vt_findings, vt_reputation)
 from .config import WORK_ROOT, Settings
 from .scoring import Finding, Recommendation, compute_score, gap, recommend, score_sandbox
 
@@ -49,6 +49,10 @@ class StaticResult:
     is_archive: bool = False
     files_inside: int = 0
     installer: str = ""   # "inno" | "nsis" | "sfx7z" quando o próprio arquivo é um instalador aberto como contêiner
+    tree: list[dict] = field(default_factory=list)            # arquivos vistos (evidence.build); colhido antes da limpeza
+    tree_total: int = 0
+    excerpts: dict[str, str] = field(default_factory=dict)    # id do arquivo na árvore -> começo do script
+    reputation: dict = field(default_factory=dict)
 
     @property
     def score(self) -> int:
@@ -61,6 +65,22 @@ class SandboxResult:
     findings: list[Finding]
     outcome: sandbox.Outcome | None = None
     error: str = ""
+
+
+def _tagged(findings: list[Finding], rel: str) -> list[Finding]:
+    for f in findings:
+        f.file = rel
+    return findings
+
+
+def _cover_by_signature(f: Finding) -> None:
+    """Conteúdo de um instalador com assinatura VÁLIDA: a assinatura cobre o arquivo inteiro, então sinal fraco ou lacuna sobre o
+    que há dentro vira informação (senão todo instalador legítimo assinado perderia o "Seguro"). Achado grave continua valendo,
+    e o que a assinatura NÃO cobre (dados ao lado do instalador, conteúdo cifrado) continua lacuna."""
+    if f.severity in ("high", "critical") or f.trust or f.cap in ("dados_externos", "conteudo_cifrado") or not (f.gap or f.points > 0):
+        return
+    f.points, f.severity, f.gap = 0, "info", False
+    f.detail = (f.detail + "\n" if f.detail else "") + "Coberto pela assinatura válida do instalador: não pontua."
 
 
 class Analyzer:
@@ -112,7 +132,7 @@ class Analyzer:
             self._check_cancel()
             src, mg, dest, depth = queue.pop(0)
             if mg == "inno":  # o cabeçalho diz o que o instalador faz, mesmo quando o conteúdo não pode ser extraído
-                findings += innosetup.header_findings(src, src.name)
+                findings += _tagged(innosetup.header_findings(src, src.name), path.name if src == path else str(src.relative_to(ext_dir)))
             ex = extract_archive(src, dest, mg, self.cancelled)
             if ex.missing_tool:
                 missing.append(f"{src.name}: {ex.missing_tool}")
@@ -166,8 +186,8 @@ class Analyzer:
         if enc:
             findings.append(Finding("archive", "Arquivo protegido por senha",
                                     "O conteúdo não pode ser inspecionado. Senha em arquivo de mods é um truque comum para escapar de antivírus. "
-                                    f"({', '.join(enc[:3])})", 25, "medium"))
-            findings.append(gap("Conteúdo protegido por senha não inspecionado", f"{len(enc)} arquivo(s)."))
+                                    f"({', '.join(enc[:3])})", 25, "medium", cap="conteudo_cifrado"))
+            findings.append(gap("Conteúdo protegido por senha não inspecionado", f"{len(enc)} arquivo(s).", cap="conteudo_cifrado"))
         if errs:
             findings.append(Finding("archive", "Extração incompleta", "; ".join(errs[:3]), 10, "medium"))
             findings.append(gap("Extração incompleta", "Parte do conteúdo não pôde ser lida."))
@@ -223,6 +243,7 @@ class Analyzer:
 
         ext_dir = self.workdir / "extracted"
         scan_targets = [path]
+        before = len(findings)
         if sr.is_archive or sr.installer:
             emit("id", "run", "Extraindo em área isolada (inclusive arquivos dentro de arquivos)…" if sr.is_archive else
                  f"Abrindo o {INSTALLER_LABEL[sr.installer]} em área isolada (sem executar)…")
@@ -236,6 +257,7 @@ class Analyzer:
         else:
             root, files_iter = path.parent, [path]
         opened = sr.is_archive or bool(sr.installer)
+        inside = findings[before:]   # achados sobre o conteúdo (extração, cabeçalho do instalador)
 
         def rel_of(p: Path) -> str:
             return str(p.relative_to(root)) if p != path and opened else p.name
@@ -279,9 +301,11 @@ class Analyzer:
             else:
                 other_active.append((p, mg))
                 if (p.suffix.lower() in INSPECT_EXT and p.suffix.lower() not in EXEC_KINDS) or k == "jar":
-                    unrunnable_active = True
+                    unrunnable_active = unrunnable_active or sr.is_archive or p == path  # dentro de instalador, quem roda é ele
             if opened:
-                findings += (name_tricks(p, mg)[:1] if p != path else [])
+                tricks = _tagged(name_tricks(p, mg)[:1], rel) if p != path else []
+                findings += tricks
+                inside += tricks
         pe_files.sort(key=lambda t: (t[1] == "lib", t[0].stat().st_size))
         emit("id", "ok", f"{KIND_LABEL.get(kind, kind)} · {human_size(size)} · SHA-256 {hashes['sha256'][:16]}…")
         self._check_cancel()
@@ -292,6 +316,7 @@ class Analyzer:
         sig_paths = [p for p, _ in pe_files[:MAX_SIG_FILES]]
         sigs = check_signatures(sig_paths)
         status_of = {p: sigs.get(str(p), {}).get("status", "?") for p in sig_paths}
+        covered = bool(sr.installer) and status_of.get(path) == "Valid"
 
         # 2. VirusTotal
         vt = self.vt()
@@ -302,7 +327,9 @@ class Analyzer:
             emit("vt", "run", "Consultando reputação pelo hash (o arquivo não é enviado)…")
             status = lambda m: emit("vt", "run", m)
             executable = kind in EXEC_KINDS.values() or kind in ("lib", "jar")  # pacote desconhecido é normal; pesa o conteúdo
-            fs, summary = vt_findings(vt.lookup(hashes["sha256"], status, self.cancelled), "", executable)
+            res = vt.lookup(hashes["sha256"], status, self.cancelled)
+            fs, summary = vt_findings(res, "", executable)
+            sr.reputation = vt_reputation(res)
             findings += fs
             inner: list[Path] = []
             if opened:
@@ -330,11 +357,12 @@ class Analyzer:
                         f.points, f.gap = 0, False
                     elif f.points > 6:
                         flagged += 1
-                findings += fs2
+                findings += _tagged(fs2, rel_of(p))
             if unknown:
                 # peso ÚNICO para o pacote (mods novos são normais); a lacuna impede "Seguro" sem reputação
                 findings.append(Finding("vt", f"{unknown} arquivo(s) internos sem reputação no VirusTotal",
                                         "Desconhecidos ou vistos pela primeira vez há menos de 30 dias.", 3, "low", gap=True))
+                inside.append(findings[-1])
             left = max(0, len(inner) - MAX_VT_LOOKUPS)
             if left:
                 findings.append(gap(f"{left} arquivo(s) internos sem consulta ao VirusTotal", f"Limite de {MAX_VT_LOOKUPS} consultas por análise (cota gratuita).", "vt"))
@@ -374,7 +402,10 @@ class Analyzer:
 
         # 4. Assinatura + análise estática
         emit("sig", "run", "Analisando assinatura digital e conteúdo…")
-        if pe_files:
+        if covered:   # a assinatura do instalador responde por tudo que ele carrega
+            findings.append(Finding("signature", f"Instalador assinado: {publisher(sigs[str(path)]['subject'])[:80]}",
+                                    "Assinatura válida e confiável pelo Windows; ela cobre o conteúdo que o instalador carrega.", -25, "info", trust=True))
+        elif pe_files:
             valid_n = sum(1 for p in sig_paths if status_of.get(p) == "Valid")
             pubs = {publisher(sigs[str(p)]["subject"]) for p in sig_paths if status_of.get(p) == "Valid"}
             all_checked = len(pe_files) <= MAX_SIG_FILES
@@ -406,19 +437,21 @@ class Analyzer:
         to_analyze = [p for p, _ in sorted(pe_files, key=lambda t: -t[0].stat().st_size) if status_of.get(p) != "Valid"][:MAX_PE_ANALYSIS]
         for p in to_analyze:
             self._check_cancel()
-            heur += analyze_pe(p)
+            heur += _tagged(analyze_pe(p), rel_of(p))
         for p, mg in other_active[:400]:
             fs3, inspected = analyze_content(p, mg, strong_only=(web_like and p.suffix.lower() == ".js"))
-            heur += fs3
+            heur += _tagged(fs3, rel_of(p))
             if not inspected:
                 uninspected.append(p.name)
         for p in soft_files:  # .lua/.rpy/.html/.svg: acusa só quando executam programa/baixam algo
-            heur += analyze_soft(p)
+            heur += _tagged(analyze_soft(p), rel_of(p))
         for p in installer_scripts:
             try:
-                heur += analyze_text(_decode_text(p.read_bytes()[: 2 << 20]), f"{p.parent.name.removesuffix('__x') or path.name} (script NSIS)", ".nsi")
+                name = path.name if p.parent == ext_dir else p.parent.name.removesuffix("__x")
+                heur += _tagged(analyze_text(_decode_text(p.read_bytes()[: 2 << 20]), f"{name} (script NSIS)", ".nsi"), rel_of(p))
             except OSError:
                 uninspected.append(p.name)
+        before = len(findings)
         if uninspected:
             findings.append(gap("Conteúdo ativo não inspecionável", f"{len(uninspected)} arquivo(s): {', '.join(uninspected[:4])}"))
         if unknown_types:
@@ -430,12 +463,17 @@ class Analyzer:
         if unrunnable_active:
             findings.append(gap("Conteúdo ativo só inspecionado estaticamente",
                                 ".jar, scripts Python, documentos com macro, .reg ou atalhos não rodam no sandbox: o comportamento real é desconhecido."))
+        inside += findings[before:]
+        if covered:
+            for f in inside + [f for f in heur if f.file != path.name]:
+                _cover_by_signature(f)
         weak = [f for f in heur if f.points > 0 and f.severity in ("info", "low", "medium")]
         pos = sum(f.points for f in weak)
         if pos > 40:  # o teto vale só para heurísticas fracas; achados high/critical nunca são achatados
             for f in weak:
                 f.points = f.points * 40 // pos
         findings += heur
+        self._collect_tree(sr, files_iter, rel_of, status_of, findings)
         if active_count == 0 and not unknown_types and not any(f.gap and f.stage in ("archive",) for f in findings) and (not sr.is_archive or sr.files_inside):
             findings.append(Finding("static", "Sem conteúdo executável",
                                     "Nenhum programa, script, biblioteca, atalho ou documento com macro foi encontrado.", 0, "info", trust=True))
@@ -456,6 +494,28 @@ class Analyzer:
         sr.recommendation = recommend(findings, bool(sr.candidates), static_only=unrunnable_active)
         emit("dec", "ok", f"Pontuação preliminar {compute_score(findings)}/100")
         return sr
+
+    # -------------------------------------------------------------- evidência (antes da limpeza apagar a extração)
+    def _collect_tree(self, sr: StaticResult, files: list[Path], rel_of, status_of: dict, findings: list[Finding]) -> None:
+        """Árvore com tipo, tamanho, SHA-256 e assinatura, e o começo dos scripts. Arquivos com achado vêm primeiro no teto."""
+        flagged = {f.file for f in findings if f.file and (f.points > 0 or f.cap)}
+        sr.tree_total = len(files)
+        ranked = sorted(files, key=lambda p: (p != sr.path, rel_of(p) not in flagged, not is_active_content(p, sniff_magic(p))))
+        for p in ranked[: evidence.MAX_FILES]:
+            self._check_cancel()
+            rel = rel_of(p)
+            entry = {"id": f"a{len(sr.tree) + 1:04d}", "caminho": rel, "tipo": "outro", "tamanho": 0, "sha256": "", "assinatura": status_of.get(p, ""), "texto_retido": False}
+            try:
+                entry["tipo"] = classify(p, sniff_magic(p))
+                entry["tamanho"] = p.stat().st_size
+                entry["sha256"] = sr.hashes["sha256"] if p == sr.path else hash_file(p)["sha256"]
+                if p.suffix.lower() in EXCERPT_EXT:
+                    text, entry["texto_retido"] = script_excerpt(p, evidence.MAX_EXCERPT)
+                    if text and len(sr.excerpts) < evidence.MAX_EXCERPTS:
+                        sr.excerpts[entry["id"]] = text
+            except OSError:
+                pass  # removido ou bloqueado pelo antivírus: fica o que já foi lido
+            sr.tree.append(entry)
 
     # -------------------------------------------------------------- sandbox
     def run_sandbox(self, sr: StaticResult, cand: Candidate, emit) -> SandboxResult:
