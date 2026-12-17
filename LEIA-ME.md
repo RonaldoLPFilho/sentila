@@ -126,6 +126,24 @@ Nada de terceiros vem no instalador. A aba **Componentes** explica o que baixar 
 
 **Chave de assinatura (mantenedor):** a lista é assinada com uma chave Ed25519 de **release**, cifrada com senha e guardada fora do PC. Criar uma vez: `python tools\make_release_key.py` (pede a senha no terminal e imprime a chave pública, que vai em `MANIFEST_PUBKEYS` em `sentinela/components.py`). Reassinar o manifesto atual (troca de chave ou novo serial): `python tools\make_manifest.py --resign --serial N`. Incluir ou atualizar um componente: `python tools\make_manifest.py --component innoextract --zip <zip> --sig <zip.sig> --serial N` (os outros componentes são preservados; `--dry-run` só mostra). Chave sem senha é recusada (só `--dev`, para testes), e o `installer\build.py` se recusa a gerar instalador enquanto o app ainda confiar na chave de desenvolvimento (para um build local de teste: `SENT_ALLOW_DEV_KEY=1`).
 
+## Parecer do Claude (servidor MCP local, opcional)
+
+Deixa o Claude ler a evidência das análises e gravar um **parecer**: se o arquivo faz algo além do que declara. Roda só neste computador, a partir do código-fonte (não vem no instalador).
+
+- **O parecer não muda a nota nem o veredito**, e não libera abrir ou instalar. Aparece em bloco separado, no resultado, no Histórico e no relatório. Cada afirmação precisa citar evidência que existe.
+- **Por padrão o Claude só recebe o que o Sentinela escreveu**: etiquetas, números, hashes e textos fixos. Nomes, caminhos, detalhes e trechos de script só depois que você clicar em **Liberar texto para o Claude** naquela análise, no Histórico. Script com texto dirigido a IA nunca tem trecho entregue.
+- `start_analysis` faz só a análise estática: nada é executado. Com a chave do VirusTotal configurada, consulta a reputação pelo hash, como o app.
+- Limite: isso controla o que sai **por este servidor**. Um Claude com acesso ao terminal ou às suas pastas pode ler os arquivos por outro caminho.
+
+Instalar e registrar no Claude Code (na pasta do projeto):
+
+```
+python -m venv .venv-mcp
+.venv-mcp\Scripts\python -m pip install -r requirements-mcp.txt
+claude mcp add sentinela --scope user -e "PYTHONPATH=%CD%" -- "%CD%\.venv-mcp\Scripts\python.exe" -m sentinela.mcp_server
+```
+(No PowerShell, troque `%CD%` por `$PWD`.) Remover: `claude mcp remove sentinela --scope user`.
+
 ## Testes
 
 ```
@@ -144,6 +162,7 @@ sentinela/
   scoring.py   pontuação, lacunas, veredito e regras/saneamento do relatório do sandbox
   innosetup.py lê o cabeçalho de instaladores Inno Setup e extrai pelo innoextract
   evidence.py  evidência estruturada (JSON) e a seção "O que este arquivo exige do sistema"
+  mcp_server.py servidor MCP local: leitura da evidência e parecer
   sandbox.py   gera o .wsb, inicia, acompanha e coleta (leituras limitadas)
   procscan.py  verificação de processos em execução (coleta, regras, amostragem, ações)
   ui_procs.py  tela "Processos"

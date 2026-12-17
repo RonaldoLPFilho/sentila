@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
+from . import evidence as ev
 from . import history as hist
 from . import procscan as ps
 from .ui import AMBER, GREEN, LEVEL_COLOR, MUTED, RED, TEXT, card, lbl
@@ -27,6 +28,7 @@ class ReportDialog(QDialog):
     def __init__(self, entry: dict, parent=None) -> None:
         super().__init__(parent)
         self.entry = entry
+        self.report = ev.report_with_assessment(entry["report"], entry["id"])
         self.setWindowTitle(f"Relatório · {KIND_ICON.get(entry['kind'], '')} · {ps.clean_text(entry['title'], 60)}")
         self.resize(860, 620)
         v = QVBoxLayout(self)
@@ -41,7 +43,7 @@ class ReportDialog(QDialog):
         f.setPixelSize(12)
         box.setFont(f)
         box.setLineWrapMode(QPlainTextEdit.NoWrap)
-        box.setPlainText(entry["report"])
+        box.setPlainText(self.report)
         v.addWidget(box, 1)
         row = QHBoxLayout()
         b_save = QPushButton("Salvar como .txt")
@@ -58,12 +60,13 @@ class ReportDialog(QDialog):
         name = f"Sentinela_{self.entry['kind']}_{time.strftime('%Y%m%d_%H%M', time.localtime(self.entry['when']))}.txt"
         dest, _ = QFileDialog.getSaveFileName(self, "Salvar relatório", str(Path.home() / "Documents" / name), "Texto (*.txt)")
         if dest:
-            Path(dest).write_text(self.entry["report"], encoding="utf-8")
+            Path(dest).write_text(self.report, encoding="utf-8")
 
 
 class EntryCard(QFrame):
     view = Signal(object)
     remove = Signal(object)
+    release = Signal(object)
 
     def __init__(self, e: dict) -> None:
         super().__init__()
@@ -85,6 +88,9 @@ class EntryCard(QFrame):
         v.addWidget(lbl(f"{e['headline']} · pontuação {e['score']}", 13, 700, color, True))
         if e["summary"]:
             v.addWidget(lbl(wrapable(e["summary"]), 12, 400, MUTED, True))
+        a = ev.load_assessment(e["id"])
+        if a:
+            v.addWidget(lbl(f"{ev.ASSESSMENT_TITLE}: {ev.PURPOSE[a['alem_do_proposito']]}", 12, 400, TEXT, True))
         h.addLayout(v, 1)
         col = QVBoxLayout()
         col.setSpacing(6)
@@ -98,6 +104,11 @@ class EntryCard(QFrame):
         b2.clicked.connect(lambda: self.remove.emit(self.e))
         col.addWidget(b1)
         col.addWidget(b2)
+        if ev.load(e["id"]) is not None:
+            b3 = QPushButton("Revogar liberação" if ev.released(e["id"]) else "Liberar texto para o Claude")
+            b3.setStyleSheet("padding: 6px 14px; font-size: 12px;")
+            b3.clicked.connect(lambda: self.release.emit(self.e))
+            col.addWidget(b3)
         col.addStretch()
         h.addLayout(col)
 
@@ -152,11 +163,28 @@ class HistoryPage(QWidget):
             c = EntryCard(e)
             c.view.connect(lambda ent: ReportDialog(ent, self).exec())
             c.remove.connect(self._remove)
+            c.release.connect(self._release)
             self.list.addWidget(c)
         self.list.addStretch()
 
     def _remove(self, e: dict) -> None:
         hist.remove(e["id"])
+        self.refresh()
+
+    def _release(self, e: dict) -> None:
+        if ev.released(e["id"]):
+            ev.set_released(e["id"], False)
+        else:
+            m = QMessageBox(QMessageBox.Question, "Sentinela", "Liberar o texto desta análise para o Claude?", parent=self)
+            m.setInformativeText("O Claude poderá ler, pelo servidor MCP, os nomes e caminhos de arquivos, os detalhes dos achados e o começo dos scripts. "
+                                 "Esse texto vem do arquivo analisado e sai deste computador para o serviço do Claude. O arquivo em si não é enviado.\n\n"
+                                 "Sem liberar, o Claude só vê etiquetas, números e hashes. Revogar impede novas leituras, não desfaz as já feitas.")
+            yes = m.addButton("Liberar", QMessageBox.AcceptRole)
+            m.setDefaultButton(m.addButton("Cancelar", QMessageBox.RejectRole))
+            m.exec()
+            if m.clickedButton() is not yes:
+                return
+            ev.set_released(e["id"], True)
         self.refresh()
 
     def _clear(self) -> None:

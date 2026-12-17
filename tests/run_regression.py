@@ -299,6 +299,9 @@ def run() -> None:
     from round16 import run_round16
     run_round16(types.SimpleNamespace(check=check, mkpe=mkpe, analyze=analyze, tmp=TMP, seven=SEVEN))
 
+    from round17 import run_round17
+    run_round17(types.SimpleNamespace(check=check, analyze=analyze))
+
     # av_blocked só para 225/226
     check("M2 FileNotFoundError não é 'bloqueado pelo antivírus'", not checks.av_blocked(FileNotFoundError(2, "x")))
     e = OSError(22, "Invalid argument")

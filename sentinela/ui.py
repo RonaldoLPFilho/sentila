@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
 from . import __version__, evidence, sandbox
 from .checks import CREATE_NO_WINDOW, KIND_LABEL, find_mpcmdrun, hash_file, human_size
 from .config import Settings
+from .evidence import build_report
 from .pipeline import Analyzer, Candidate, SandboxResult, StaticResult
 from .scoring import Finding, Verdict, build_verdict, final_findings
 
@@ -929,6 +930,11 @@ class ResultPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("page")
+        self.entry_id = ""
+        self.assessment: QLabel | None = None
+        self._poll = QTimer(self)
+        self._poll.setInterval(3000)
+        self._poll.timeout.connect(self._poll_assessment)
         root = QVBoxLayout(self)
         root.setContentsMargins(40, 28, 40, 24)
         root.setSpacing(16)
@@ -1037,13 +1043,37 @@ class ResultPage(QWidget):
         v = QVBoxLayout(box)
         v.setContentsMargins(17, 11, 14, 11)
         v.setSpacing(4)
+        self.assessment = lbl("", 12, 400, TEXT, True)   # preenchido quando (e se) o modelo gravar um parecer
+        self.assessment.hide()
         found = evidence.system_requirements(findings)
         for line in evidence.requirement_lines(findings):
             v.addWidget(lbl(line, 13, 600 if line in found else 400, TEXT if line in found else MUTED, True))
+        v.addWidget(self.assessment)
         self.list.addWidget(box)
+
+    def set_entry(self, entry_id: str) -> None:
+        """Entrada do histórico desta análise: o parecer, que chega depois pelo servidor MCP, aparece aqui sem recarregar."""
+        self.entry_id = entry_id
+        self._poll_assessment()
+
+    def _poll_assessment(self) -> None:
+        a = evidence.load_assessment(self.entry_id) if self.entry_id else None
+        if self.assessment is not None:
+            self.assessment.setText("\n".join([evidence.ASSESSMENT_TITLE.upper(), *evidence.assessment_lines(a)]) if a else "")
+            self.assessment.setVisible(a is not None)
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        self._poll_assessment()
+        self._poll.start()
+
+    def hideEvent(self, e) -> None:
+        super().hideEvent(e)
+        self._poll.stop()
 
     def show_result(self, sr: StaticResult, sbr: SandboxResult | None, verdict: Verdict, freed: int, shot: QPixmap | None,
                     sandbox_ok: bool, can_force: bool, findings: list[Finding]) -> None:
+        self.entry_id = ""
         color = LEVEL_COLOR[verdict.level]
         self.headline.setText(verdict.headline)
         set_style(self.headline, color)
@@ -1113,25 +1143,6 @@ class ResultPage(QWidget):
 
 
 # ------------------------------------------------------------------ janela principal
-
-def build_report(sr: StaticResult, sbr: SandboxResult | None, v: Verdict, findings: list[Finding]) -> str:
-    lines = ["RELATÓRIO SENTINELA", "=" * 60, f"Arquivo : {sr.path}", f"Tipo    : {KIND_LABEL.get(sr.kind, sr.kind)} · {human_size(sr.size)}",
-             f"SHA-256 : {sr.hashes.get('sha256')}", f"MD5     : {sr.hashes.get('md5')}", "",
-             f"VEREDITO: {v.headline.upper()} ({v.score}/100)", v.summary, "",
-             evidence.SYSTEM_TITLE.upper(), "-" * 60, *(f"- {x}" for x in evidence.requirement_lines(findings)), ""]
-    for title, sel in (("PONTOS DE ATENÇÃO", lambda f: f.points > 0), ("NÃO VERIFICADO", lambda f: f.gap and f.points <= 0),
-                       ("A FAVOR", lambda f: f.points < 0), ("INFORMAÇÕES", lambda f: f.points == 0 and not f.gap)):
-        items = [f for f in findings if sel(f)]
-        if items:
-            lines += [title, "-" * 60]
-            for f in items:
-                lines.append(f"[{f.points:+d}] ({f.stage}) {f.title}")
-                if f.detail:
-                    lines += ["      " + d for d in f.detail.splitlines()]
-            lines.append("")
-    lines.append("Nenhuma análise garante 100% de segurança.")
-    return "\n".join(lines)
-
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
@@ -1430,9 +1441,11 @@ class MainWindow(QMainWindow):
         self.progress.elapsed.stop()
         try:
             from . import history as _hist
-            _hist.record("files", sr.path.name, verdict.level, verdict.headline, verdict.score, verdict.summary, build_report(sr, sbr, verdict, findings),
+            entry = _hist.record("files", sr.path.name, verdict.level, verdict.headline, verdict.score, verdict.summary, build_report(sr, sbr, verdict, findings),
                          self.progress.elapsed.seconds(), KIND_LABEL.get(sr.kind, sr.kind),
                          evidence=(evidence.build(sr, sbr, verdict, findings), sr.excerpts))
+            if entry:
+                self.result.set_entry(entry["id"])
         except Exception:  # noqa: BLE001  o histórico nunca pode quebrar a análise
             pass
         self._show_files(self.result)
@@ -1494,7 +1507,7 @@ class MainWindow(QMainWindow):
         v = build_verdict(findings, bool(self.sbr and self.sbr.ran))
         dest, _ = QFileDialog.getSaveFileName(self, "Salvar relatório", str(Path.home() / "Documents" / f"Sentinela_{self.sr.path.stem}.txt"), "Texto (*.txt)")
         if dest:
-            Path(dest).write_text(build_report(self.sr, self.sbr, v, findings), encoding="utf-8")
+            Path(dest).write_text(evidence.report_with_assessment(build_report(self.sr, self.sbr, v, findings), self.result.entry_id), encoding="utf-8")
 
     def enable_sandbox(self) -> None:
         QMessageBox.information(self, "Sentinela", "O Windows vai pedir permissão de administrador para ativar o recurso. "

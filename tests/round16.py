@@ -15,7 +15,7 @@ from pathlib import Path
 from round15 import AI_PHRASE, INNO_SIG, _block, _istr, _lzma1
 
 TOP = {"esquema", "amostra", "veredito", "achados", "capacidades", "reputacao", "arquivos", "arquivos_total", "sandbox", "lacunas", "texto_retido"}
-FINDING = {"id": str, "etapa": str, "etiqueta": str, "severidade": str, "pontos": int, "lacuna": bool, "a_favor": bool, "arquivo": str, "titulo": str,
+FINDING = {"id": str, "etapa": str, "etiqueta": str, "severidade": str, "pontos": int, "lacuna": bool, "a_favor": bool, "arquivo": str, "regra": str, "titulo": str,
            "detalhe": str}
 FILE = {"id": str, "caminho": str, "tipo": str, "tamanho": int, "sha256": str, "assinatura": str, "texto_retido": bool}
 
