@@ -88,6 +88,9 @@ class EntryCard(QFrame):
         v.addWidget(lbl(f"{e['headline']} · pontuação {e['score']}", 13, 700, color, True))
         if e["summary"]:
             v.addWidget(lbl(wrapable(e["summary"]), 12, 400, MUTED, True))
+        has_evidence = ev.load(e["id"]) is not None
+        if e["kind"] == "files" and not has_evidence:
+            v.addWidget(lbl("O Claude não consegue ler esta análise (feita antes desse recurso). Analise o arquivo de novo para poder liberar.", 12, 400, MUTED, True))
         a = ev.load_assessment(e["id"])
         if a:
             v.addWidget(lbl(f"{ev.ASSESSMENT_TITLE}: {ev.PURPOSE[a['alem_do_proposito']]}", 12, 400, TEXT, True))
@@ -104,7 +107,7 @@ class EntryCard(QFrame):
         b2.clicked.connect(lambda: self.remove.emit(self.e))
         col.addWidget(b1)
         col.addWidget(b2)
-        if ev.load(e["id"]) is not None:
+        if has_evidence:
             b3 = QPushButton("Revogar liberação" if ev.released(e["id"]) else "Liberar texto para o Claude")
             b3.setStyleSheet("padding: 6px 14px; font-size: 12px;")
             b3.clicked.connect(lambda: self.release.emit(self.e))
